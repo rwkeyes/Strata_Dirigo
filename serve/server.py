@@ -287,6 +287,9 @@ KEEPALIVE_S = 10.0          # a held-back tool argument leaves the stream quiet:
 # Anthropic clients add /v1/messages to their base URL themselves. A base URL that already ends in /v1 (copied from an OpenAI-style
 # setup) makes them post /v1/v1/messages; these two paths mean the same as the real ones. Nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
+# The endpoints that run the model.  Anything else (/props, /v1/tuning, a health check) must never be counted, or a
+# calibration attaching to a live box would think the box is busy when it is only being polled.
+MODEL_REQUEST_PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/completions", "/v1/responses")
 CTX_SLACK = 8               # `strata --serve` rejects prompt + max_new + 8 > context: keep the same margin here
 
 
@@ -1503,6 +1506,49 @@ class StrataEngine:
                     self.last[key] = int(value)
                 except ValueError:
                     pass
+
+    def tune(self, settings: dict, timeout: float = 60.0) -> dict:
+        """The runtime retune: `TUNE adapt_every=8 adapt_swaps=160` between requests changes settings of the RUNNING
+        engine -- no restart, no weight reload, no session reset (each of these settings is read out of the engine's
+        options at the moment it is used; see handle_tune in src/program/generate.cpp for the keys).  -> {"applied":
+        {key: value}, "refused": [...key=value...]}; raises ValueError when the engine refuses the whole line and
+        EngineDied when it is gone.  The caller holds the service's FIFO, as for vram()."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        parts = []
+        for k, v in settings.items():
+            key = str(k).strip().lstrip("-").replace("-", "_")
+            if isinstance(v, bool):
+                v = int(v)
+            parts.append(f"{key}={v}")
+        if not parts:
+            raise ValueError("tune() needs at least one setting")
+        self.proc.stdin.write("TUNE " + " ".join(parts) + "\n")
+        self.proc.stdin.flush()
+        deadline = time.time() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied("the engine did not answer the TUNE command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or "the engine refused the TUNE command")
+            if line.startswith("TUNED"):
+                head, _, tail = line[5:].strip().partition("refused:")
+                applied: dict = {}
+                for kv in head.split():
+                    k, _, v = kv.partition("=")
+                    if not k or not v:
+                        continue
+                    try:
+                        applied[k] = int(v) if v.lstrip("-").isdigit() else float(v)
+                    except ValueError:                      # e.g. a note glued to the value
+                        applied[k] = v
+                refused = [t for t in tail.replace("(", " ").replace(")", " ").split() if "=" in t]
+                return {"applied": applied, "refused": refused}
 
     def vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
@@ -4563,6 +4609,10 @@ class Service:
         from serve.prometheus import Latencies
         self.latencies = Latencies()                     # GET /metrics in Prometheus text: the latency histograms
         self.last_request_at = None                      # when a request last started or finished
+        # Request accounting for a calibration that attaches to a LIVE server: it has to prove the box is idle before
+        # a sweep and that nothing arrived during one.  `totals["requests"]` already existed for /v1/status and was
+        # never incremented; that is the counter now, so there is one number and not two.  `in_flight` is new.
+        self.in_flight = 0
         self.started_at = time.time()
         self.instance_id = uuid.uuid4().hex
         self.status_lock = threading.Lock()
@@ -5293,6 +5343,26 @@ class Service:
         with self.status_lock:
             reading = self.status.get("busy") and self.status.get("first_token") is None
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
+
+    def count_request_in(self) -> None:
+        """One model request entered.  It does NOT touch totals["requests"]: the generation path already counts a
+        finished request there (openai_chunks), and a second incrementer made every request read as two.  What is new
+        is only the in-flight count - the number a live-box calibration asks for and the server never kept."""
+        with self.status_lock:
+            self.in_flight += 1
+            self.last_request_at = time.time()
+
+    def count_request_out(self) -> None:
+        with self.status_lock:
+            self.in_flight = max(0, self.in_flight - 1)
+            self.last_request_at = time.time()
+
+    def request_counts(self) -> dict:
+        """{"served": N, "busy": b, "idle_s": s}: what a live-box calibration proves idleness with.  `served` is the
+        same number /v1/status reports as activity.requests - one counter, two readers."""
+        with self.status_lock:
+            idle = round(time.time() - self.last_request_at, 1) if self.last_request_at else None
+            return {"served": self.totals.get("requests", 0), "busy": self.in_flight, "idle_s": idle}
 
     def begin_request(self, path, req):
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
@@ -7810,6 +7880,17 @@ def make_handler(svc: Service):
                         slots = [{"id": 0, "n_ctx": svc.reported_ctx(), "is_processing": busy,
                                   "n_prompt_tokens": in_use}]
                     self._json(200, slots if loaded else [])
+            elif path == "/v1/tuning":
+                if self._authorized_telemetry():
+                    tuner = getattr(svc, "tuner", None)
+                    report = tuner.report() if tuner else \
+                        {"mode": "off", "note": "the tuner is not running (start the server with "
+                                                "--auto-tune shadow|on)"}
+                    # the exact request accounting a calibration needs to prove this box is idle (the tuner's own
+                    # `seen` only counts what its sampling admitted, which is a weaker statement)
+                    report["requests"] = svc.request_counts()
+                    self._json(200, report)
+                    return
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
@@ -7817,10 +7898,16 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):
+            counted = self.path.split("?")[0].rstrip("/") in MODEL_REQUEST_PATHS
+            if counted:
+                svc.count_request_in()
             try:
                 self._post()
             except BadBody as e:                              # #893: a malformed or oversized chunked body
                 self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            finally:
+                if counted:
+                    svc.count_request_out()
 
         def _post(self):
             if not self._authorized():
@@ -7912,6 +7999,25 @@ def make_handler(svc: Service):
                             svc.fifo.release()
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
+                    return
+                if path == "/v1/tune":                       # the runtime retune, for an operator or a tuner
+                    if not self._authorized_telemetry():
+                        return
+                    try:
+                        # the body was parsed into `req` for this family of paths, above: do not read it twice
+                        body = req if isinstance(req, dict) else {}
+                        settings = body.get("settings")
+                        if not isinstance(settings, dict) or not settings:
+                            self._json(400, {"error": {"message": "expected {\"settings\": {flag: value, ...}}"}})
+                            return
+                        if not (getattr(svc, "status", {}) or {}).get("busy"):
+                            reply = svc.engine.tune(settings)
+                            self._json(200, {"engine": "ok", **reply})
+                        else:
+                            self._json(409, {"error": {"message": "a request is in flight; TUNE applies between "
+                                                                  "requests"}})
+                    except Exception as e:                   # noqa: BLE001 - a refused TUNE is not a server error
+                        self._json(400, {"error": {"message": f"{type(e).__name__}: {e}"}})
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
@@ -9545,6 +9651,14 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     ap.add_argument("--no-fit-max-tokens", action="store_true",
                     help="answer 400 when prompt + max_tokens does not fit the context, like llama.cpp "
                          "(also \"fit_max_tokens\": false in the config). A prompt that alone does not fit is always 400")
+    ap.add_argument("--auto-tune", choices=["off", "shadow", "on"], default=os.environ.get("STRATA_AUTO_TUNE", "shadow"),
+                    help="hot-tune this install from the requests it serves: off (nothing), shadow (classify and "
+                         "record what it would do; change nothing - the default), on (explore and apply between "
+                         "requests through TUNE).  Settings set on the command line are never touched.  See "
+                         "serve/autotune.py and /v1/tuning.")
+    ap.add_argument("--auto-tune-budget", type=float, default=240.0,
+                    help="with --auto-tune on: how many requests this session may carry an experimental value "
+                         "(default 240; each arm request sits between two baseline requests)")
     ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
@@ -9832,6 +9946,23 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     svc.launch_attestation = launch_attestation
+    svc.tuner = None
+    try:
+        if a.auto_tune != "off" and a.engine == "strata":
+            from serve.autotune import AutoTuner
+            _flag_to_setting = {"--pcie-frac": "pcie_frac", "--spec-min-p": "spec_min_p",
+                                "--adapt-every": "adapt_every", "--adapt-swaps": "adapt_swaps",
+                                "--adapt-decay": "adapt_decay", "--adapt-min-gain": "adapt_min_gain",
+                                "--prompt-cache": "prompt_cache", "--short-read": "short_read"}
+            _args = list(cfg.get("args") or [])
+            _pinned = {_flag_to_setting[f] for f in _flag_to_setting if f in _args}
+            svc.tuner = AutoTuner(cfg=cfg, engine=engine, service=svc, model=default_model_name(cfg),
+                                  mode=a.auto_tune, pinned=_pinned, say=print)
+            svc.tuner.explore_cap = int(a.auto_tune_budget)
+            svc.tuner.start()
+    except Exception as _e:                       # a tuner that cannot start must never stop the server
+        print(f"[strata] auto-tune unavailable: {type(_e).__name__}: {_e}", flush=True)
+        svc.tuner = None
     if (cfg.get("arch") or "") == "deepseek41" and vision is None and a.engine == "strata":
         # DeepSeek-V4.1 reads pictures with the engine's own tower (--vision on, the default): no separate reader process.
         # `--vision off` in the config's args, or a pack without a tower, leaves svc.vision None: pictures are refused with the 400 as before.
