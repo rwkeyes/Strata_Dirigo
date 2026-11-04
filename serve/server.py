@@ -4629,6 +4629,12 @@ class Service:
         # Thinking budget by prompt: a request that asks for a short direct answer does not pay for a thinking
         # block (measured on this box: 313-405 reasoning characters before a one-line answer).  off | shadow | on.
         self.thinking_policy = "off"
+        # Short-answer depth: when the ANSWER budget is short the draft chain does not need the full depth
+        # (spec 4 vs 6 at max_tokens 8: +11.3 % decode, -1.9 % wall, 20 prompts x 2 rounds).  Keyed on
+        # max_tokens, never on the prompt kind - at 128-token answers 6 is best.  0 = off.
+        self.short_spec = 0
+        self.short_spec_max_tokens = 16
+        self.short_spec_stats = {"applied": 0, "last": None}
         self.thinking_stats = {"direct": 0, "reason": 0, "applied": 0, "shadowed": 0, "last": None}
         # Request accounting for a calibration that attaches to a LIVE server: it has to prove the box is idle before
         # a sweep and that nothing arrived during one.  `totals["requests"]` already existed for /v1/status and was
@@ -5308,11 +5314,13 @@ class Service:
                 if req.get("reasoning_effort") in (None, "") and not req.get("reasoning") and \
                         "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
                     req["reasoning_effort"] = effort
+                    req["_effort_from_shared"] = True      # the server's default, not the client's choice
             elif not req.get("thinking") and not req.get("output_config"):
                 if effort == "none":
                     req["thinking"] = {"type": "disabled"}
                 else:
                     req["output_config"] = {"effort": effort}
+                req["_effort_from_shared"] = True
         return req
 
     def start_telemetry(self):
@@ -5447,7 +5455,29 @@ class Service:
         return {"mode": self.thinking_policy,
                 **{k: v for k, v in self.thinking_stats.items() if k != "last"}}
 
-    def apply_thinking_policy(self, messages, kwargs: dict) -> None:
+    @staticmethod
+    def client_asked_for_thinking(req, kwargs: dict) -> bool:
+        """True when the REQUEST names a thinking level or turns thinking off (a server-filled default does not
+        count: with_shared() writes reasoning_effort on every request when a shared level exists, which silently
+        disabled this policy before)."""
+        if kwargs.get("enable_thinking") is False:
+            return True
+        if not isinstance(req, dict):
+            return "reasoning_effort" in kwargs
+        if req.get("_effort_from_shared"):
+            return False
+        if req.get("reasoning_effort") not in (None, ""):
+            return True
+        if isinstance(req.get("reasoning"), dict) and req["reasoning"].get("effort"):
+            return True
+        ctk = req.get("chat_template_kwargs")
+        if isinstance(ctk, dict) and ("reasoning_effort" in ctk or "enable_thinking" in ctk):
+            return True
+        if req.get("output_config") or req.get("thinking"):
+            return True
+        return False
+
+    def apply_thinking_policy(self, messages, kwargs: dict, req=None) -> None:
         """Turn thinking OFF for a request that asks for a short, direct answer - in place, before the prompt is
         rendered, so the template and the parser agree (they read the same kwargs).
 
@@ -5456,7 +5486,7 @@ class Service:
         """
         if self.thinking_policy == "off":
             return
-        if kwargs.get("enable_thinking") is False or "reasoning_effort" in kwargs:
+        if self.client_asked_for_thinking(req, kwargs):
             return
         try:
             verdict = prompt_kind.wants_direct_answer(prompt_kind.messages_text(messages))
@@ -5477,6 +5507,37 @@ class Service:
             print(f"[strata] thinking policy: thinking off ({verdict})", flush=True)
         kwargs.pop("reasoning_effort", None)
         kwargs["enable_thinking"] = False
+
+    def set_short_spec(self, spec, max_tokens) -> None:
+        self.short_spec = spec if isinstance(spec, int) and not isinstance(spec, bool) and 2 <= spec <= 32 else 0
+        self.short_spec_max_tokens = (max_tokens if isinstance(max_tokens, int) and not isinstance(max_tokens, bool)
+                                      and max_tokens > 0 else 16)
+        if self.short_spec:
+            print(f"[strata] short-answer depth: spec {self.short_spec} when max_tokens <= "
+                  f"{self.short_spec_max_tokens}", flush=True)
+
+    def short_spec_report(self) -> dict:
+        return {"spec": self.short_spec, "max_tokens": self.short_spec_max_tokens,
+                "applied": self.short_spec_stats["applied"]}
+
+    def apply_short_spec(self, sampling, max_new):
+        """spec=N for a request whose ANSWER BUDGET is short.  The client's own strata_tune always wins."""
+        if not self.short_spec or not isinstance(sampling, dict) or not max_new or max_new <= 0:
+            return sampling
+        if max_new > self.short_spec_max_tokens:
+            return sampling
+        tune = sampling.get("strata_tune")
+        tune = dict(tune) if isinstance(tune, dict) else {}
+        if "spec" in tune:
+            return sampling
+        tune["spec"] = self.short_spec
+        self.short_spec_stats["applied"] += 1
+        if self.short_spec_stats["last"] != max_new:
+            self.short_spec_stats["last"] = max_new
+            print(f"[strata] short-answer depth: spec {self.short_spec} (max_tokens {max_new})", flush=True)
+        out = dict(sampling)
+        out["strata_tune"] = tune
+        return out
 
     def begin_request(self, path, req):
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
@@ -5744,7 +5805,7 @@ class Service:
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
-        self.apply_thinking_policy(messages, kwargs)   # before the render: the template and the parser share kwargs
+        self.apply_thinking_policy(messages, kwargs, req)   # before the render: the template and the parser share kwargs
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
@@ -6075,6 +6136,7 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
+        sampling = self.apply_short_spec(sampling, max_new)
         budget = self.reasoning_budget(sampling) if thinking else None
         if thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
@@ -8007,6 +8069,7 @@ def make_handler(svc: Service):
                     report["requests"] = svc.request_counts()
                     report["code_tune"] = svc.code_tune_report()
                     report["thinking"] = svc.thinking_report()
+                    report["short_answer"] = svc.short_spec_report()
                     self._json(200, report)
                     return
             elif path == "/v1/status":
@@ -10096,6 +10159,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     _ct = dict(_ct) if isinstance(_ct, dict) else {}
     svc.set_code_tune(a.code_tune or _ct.get("mode") or "off",
                       {k: v for k, v in _ct.items() if k in ("code", "prose") and isinstance(v, dict)})
+    _sa = cfg.get("short_answer")
+    if isinstance(_sa, dict):
+        try:
+            svc.set_short_spec(_sa.get("spec", 0), _sa.get("max_tokens", 16))
+        except (TypeError, ValueError):
+            print("[strata] short_answer in the config is malformed - ignored", flush=True)
     _tp = cfg.get("thinking_policy")
     svc.set_thinking_policy(a.thinking_policy or (_tp if isinstance(_tp, str) else "") or "off")
     if (cfg.get("arch") or "") == "deepseek41" and vision is None and a.engine == "strata":
