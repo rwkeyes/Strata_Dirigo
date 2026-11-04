@@ -86,6 +86,7 @@ from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
+from serve import prompt_kind  # noqa: E402
 from serve import images as images_api  # noqa: E402
 
 IM_END = "<|im_end|>"
@@ -4609,6 +4610,12 @@ class Service:
         from serve.prometheus import Latencies
         self.latencies = Latencies()                     # GET /metrics in Prometheus text: the latency histograms
         self.last_request_at = None                      # when a request last started or finished
+        # Per-request retune by the kind of answer the prompt asks for (serve/prompt_kind.py).  OFF by default:
+        # the profile's values must come from a measurement on this box, never from a guess.
+        self.code_tune_mode = "off"
+        self.code_tune_profiles: dict = {}
+        self.code_tune_stats = {"labelled": {"code": 0, "prose": 0}, "applied": {"code": 0, "prose": 0},
+                                "shadowed": {"code": 0, "prose": 0}, "last": None}
         # Request accounting for a calibration that attaches to a LIVE server: it has to prove the box is idle before
         # a sweep and that nothing arrived during one.  `totals["requests"]` already existed for /v1/status and was
         # never incremented; that is the counter now, so there is one number and not two.  `in_flight` is new.
@@ -5364,6 +5371,59 @@ class Service:
             idle = round(time.time() - self.last_request_at, 1) if self.last_request_at else None
             return {"served": self.totals.get("requests", 0), "busy": self.in_flight, "idle_s": idle}
 
+    def set_code_tune(self, mode: str, profiles: dict | None = None) -> None:
+        """Turn on the per-request retune.  `profiles` is {kind: {key: value}} with the engine's per-request keys
+        (`spec_min_p`, `pcie_frac`); a kind with no profile is left alone."""
+        self.code_tune_mode = mode if mode in ("off", "shadow", "on") else "off"
+        self.code_tune_profiles = {k: {kk: float(vv) for kk, vv in (v or {}).items()
+                                      if kk in ("spec_min_p", "pcie_frac")}
+                                  for k, v in (profiles or {}).items() if k in ("code", "prose")}
+        if self.code_tune_mode != "off":
+            print(f"[strata] code-tune: {self.code_tune_mode}, profile {self.code_tune_profiles or '{} (labels only)'}",
+                  flush=True)
+
+    def code_tune_report(self) -> dict:
+        return {"mode": self.code_tune_mode, "profiles": self.code_tune_profiles,
+                **{k: v for k, v in self.code_tune_stats.items() if k != "last"}}
+
+    def _code_tune_say(self, what: str) -> None:
+        """One line per CHANGE of decision: a per-request line would be as noisy as the engine's own log."""
+        if what == self.code_tune_stats.get("last"):
+            return
+        self.code_tune_stats["last"] = what
+        print(f"[strata] code-tune: {what}", flush=True)
+
+    def code_tune_sampling(self, ids, sampling: dict) -> dict:
+        """Retune THIS request for the kind of answer its prompt asks for.
+
+        The keys it sets are the engine's own per-request ones (`spec_min_p`, `pcie_frac`), so nothing global
+        changes: the next request gets its own value, and a caller's own `strata_tune` always wins.  `shadow`
+        labels and logs; `on` also applies.  Classify the prompt's own text - no model, no extra request.
+        """
+        if self.code_tune_mode == "off" or not ids:
+            return sampling
+        try:
+            text = self.tok.decode(list(ids)[-8192:], errors="replace")
+            label = prompt_kind.classify(text)
+        except Exception:                       # noqa: BLE001 - a decode or classify failure must not fail a request
+            return sampling
+        self.code_tune_stats["labelled"][label.kind] += 1
+        have: dict = {}
+        raw = sampling.get("strata_tune")
+        if isinstance(raw, dict):
+            have = dict(raw)
+        want = {k: float(v) for k, v in (self.code_tune_profiles.get(label.kind) or {}).items() if k not in have}
+        if not want:
+            return sampling
+        setting = " ".join(f"{k}={v:g}" for k, v in want.items())
+        if self.code_tune_mode == "shadow":
+            self.code_tune_stats["shadowed"][label.kind] += 1
+            self._code_tune_say(f"{label} -> would set {setting} (shadow)")
+            return sampling
+        self.code_tune_stats["applied"][label.kind] += 1
+        self._code_tune_say(f"{label} -> {setting}")
+        return {**sampling, "strata_tune": {**have, **want}}
+
     def begin_request(self, path, req):
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
         if not self.api_monitor:
@@ -5939,6 +5999,7 @@ class Service:
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
+        sampling = self.code_tune_sampling(ids, sampling or {})
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
@@ -7889,6 +7950,7 @@ def make_handler(svc: Service):
                     # the exact request accounting a calibration needs to prove this box is idle (the tuner's own
                     # `seen` only counts what its sampling admitted, which is a weaker statement)
                     report["requests"] = svc.request_counts()
+                    report["code_tune"] = svc.code_tune_report()
                     self._json(200, report)
                     return
             elif path == "/v1/status":
@@ -9659,6 +9721,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     ap.add_argument("--auto-tune-budget", type=float, default=240.0,
                     help="with --auto-tune on: how many requests this session may carry an experimental value "
                          "(default 240; each arm request sits between two baseline requests)")
+    ap.add_argument("--code-tune", choices=["off", "shadow", "on"], default=None,
+                    help="retune every request for the kind of answer its prompt asks for (serve/prompt_kind.py): "
+                         "off (default), shadow (label each request and log what it would set; change nothing), "
+                         "on (apply the run config's code_tune profile through the engine's per-request keys). "
+                         "The values come from \"code_tune\": {\"mode\": ..., \"code\": {\"spec_min_p\": ...}, "
+                         "\"prose\": {...}} in the config - never from a default.")
     ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
@@ -9963,6 +10031,10 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     except Exception as _e:                       # a tuner that cannot start must never stop the server
         print(f"[strata] auto-tune unavailable: {type(_e).__name__}: {_e}", flush=True)
         svc.tuner = None
+    _ct = cfg.get("code_tune")
+    _ct = dict(_ct) if isinstance(_ct, dict) else {}
+    svc.set_code_tune(a.code_tune or _ct.get("mode") or "off",
+                      {k: v for k, v in _ct.items() if k in ("code", "prose") and isinstance(v, dict)})
     if (cfg.get("arch") or "") == "deepseek41" and vision is None and a.engine == "strata":
         # DeepSeek-V4.1 reads pictures with the engine's own tower (--vision on, the default): no separate reader process.
         # `--vision off` in the config's args, or a pack without a tower, leaves svc.vision None: pictures are refused with the 400 as before.
