@@ -15189,6 +15189,7 @@ int main(int argc, char** argv) {
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
             std::string req_draft;   // draft=mtp|dflash2 (--draft auto): which drafter this request uses
             bool req_min_p_set = false;
+            int req_spec = 0;        // spec=N: this request's draft depth (2..--spec; down only, see below)
             double req_pipe = -1.0;   // --prefill-pipe for this request (setup's calibration of a layer split)
             int req_aux_cpus = -1;   // aux_cpus=0|1: --aux-cpus for this request (-1 = the start-up value)
             // #2228: img_keys=<hex>,<hex>,... (GENI): each picture's key from the server (its normalized bytes' hash),
@@ -15237,6 +15238,7 @@ int main(int argc, char** argv) {
                     else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
                     else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
                     else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
+                    else if (key == "spec") req_spec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
@@ -15299,6 +15301,11 @@ int main(int argc, char** argv) {
                 if (!req_df2 && !req_min_p_set && o.draft_mtp_min_p >= 0.0) req_spec_min_p = o.draft_mtp_min_p;
                 if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
                 S_mtp = req_df2 ? S_mtp_wide : S_mtp_narrow;
+                // spec=N: this request's draft depth.  DOWN only - the verifiers and their buffers were sized
+                // from --spec at load and the kernel shapes are fixed, so a deeper window than the start's is
+                // refused rather than silently half-allocated.  The drafter keeps its chain; the loops below
+                // check fewer of its drafts, which is where the depth costs and earns its time.
+                if (req_spec > 0) S_mtp = std::clamp(req_spec, 2, S_mtp_wide);
                 S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
             }

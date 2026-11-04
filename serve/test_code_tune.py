@@ -96,6 +96,21 @@ def test_set_code_tune_filters_to_the_engine_per_request_keys():
     assert svc.code_tune_mode == "off" and svc.code_tune_profiles == {}
 
 
+def test_draft_depth_is_forwarded_per_request():
+    keys = S.StrataEngine.sampling_keys({"strata_tune": {"spec": 2}})
+    assert " spec=2" in keys, keys
+    for bad in (1, 0, -3, 33, True, "4", 4.5):
+        keys = S.StrataEngine.sampling_keys({"strata_tune": {"spec": bad}})
+        assert "spec=" not in keys, (bad, keys)
+
+
+def test_a_depth_profile_is_applied_and_floored_at_two():
+    svc = service(CODE_TEXT, "on", {"code": {"spec": 2}})
+    out = S.Service.code_tune_sampling(svc, [1], {})
+    assert out["strata_tune"] == {"spec": 2.0}
+    assert " spec=2" in S.StrataEngine.sampling_keys(out)
+
+
 def test_report_shape():
     svc = service(CODE_TEXT, "shadow", PROFILES)
     S.Service.code_tune_sampling(svc, [1], {})

@@ -9146,10 +9146,10 @@ int main(int argc, char **argv) try {
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
-        const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
-        if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
+        const int S_mtp_max = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
+        if (use_mtp && S_mtp_max < S) mtp.set_max_drafts(S_mtp_max - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
-        else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
+        else if (use_mtp && mtp.max_t() > S_mtp_max) mtp.set_max_drafts(S_mtp_max - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
@@ -10189,6 +10189,7 @@ int main(int argc, char **argv) try {
             // prompt order; the conversation cache matches a picture by it and its grid instead of its embedding floats
             std::vector<uint64_t> req_img_keys;
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
+            int req_spec = 0;        // spec=N: this request's draft depth (2..--spec; down only)
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -10227,6 +10228,7 @@ int main(int argc, char **argv) try {
                     }
                     else if (key == "pcie_frac") req_pcie_frac = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
+                    else if (key == "spec") req_spec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -10242,6 +10244,10 @@ int main(int argc, char **argv) try {
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }
+            // this request's draft depth: DOWN only (the verifier rows and buffers were sized from --spec at
+            // load).  Shadowing the start-up value from here on is the whole mechanism: every window loop below
+            // reads S_mtp, and the drafter's chain is simply not exhausted.
+            const int S_mtp = req_spec > 0 ? std::clamp(req_spec, 2, S_mtp_max) : S_mtp_max;
             std::string emb_path;
             if (geni && endp != nullptr) {
                 while (*endp == ' ') ++endp;

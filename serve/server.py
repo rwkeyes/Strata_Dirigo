@@ -1635,6 +1635,12 @@ class StrataEngine:
                 v = tune.get(k)
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
                     keys += f" {k}={float(v)!r}"
+            # the draft depth for THIS request: the engine takes it per request and clamps it to 2..--spec
+            # (a deeper window than the engine was started with is refused there, not here)
+            v = tune.get("spec")
+            if (isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer()
+                    and 2 <= int(v) <= 32):
+                keys += f" spec={int(v)}"
             # a layer split's prompt chunks (--prefill-pipe): 0 off, 1 evened out, > 1 the rig's b/a in tokens
             v = tune.get("prefill_pipe")
             if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 262144.0:
@@ -5376,7 +5382,7 @@ class Service:
         (`spec_min_p`, `pcie_frac`); a kind with no profile is left alone."""
         self.code_tune_mode = mode if mode in ("off", "shadow", "on") else "off"
         self.code_tune_profiles = {k: {kk: float(vv) for kk, vv in (v or {}).items()
-                                      if kk in ("spec_min_p", "pcie_frac")}
+                                      if kk in ("spec_min_p", "pcie_frac", "spec")}
                                   for k, v in (profiles or {}).items() if k in ("code", "prose")}
         if self.code_tune_mode != "off":
             print(f"[strata] code-tune: {self.code_tune_mode}, profile {self.code_tune_profiles or '{} (labels only)'}",
@@ -9258,7 +9264,7 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
         elif key == "strata_tune":           # a saved tuning's per-request settings (strata_control/presets.py)
             if not isinstance(value, dict):
                 raise SystemExit(f"[strata] config sampling.strata_tune={value!r}: expected an object")
-            out[key] = {k: v for k, v in value.items() if k in ("pcie_frac", "spec_min_p", "aux_cpus")}
+            out[key] = {k: v for k, v in value.items() if k in ("pcie_frac", "spec_min_p", "aux_cpus", "spec")}
         elif key == "experimental_speed_projection":
             if not isinstance(value, bool):
                 raise SystemExit(f"[strata] config sampling.experimental_speed_projection={value!r}: expected true or "
