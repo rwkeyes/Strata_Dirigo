@@ -10190,6 +10190,7 @@ int main(int argc, char **argv) try {
             std::vector<uint64_t> req_img_keys;
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
             int req_spec = 0;        // spec=N: this request's draft depth (2..--spec; down only)
+            int req_lookup = -1;     // lookup=0|1: this request's prompt-lookup windows (-1 = the start's)
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -10229,6 +10230,7 @@ int main(int argc, char **argv) try {
                     else if (key == "pcie_frac") req_pcie_frac = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "spec") req_spec = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "lookup") req_lookup = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -10248,6 +10250,9 @@ int main(int argc, char **argv) try {
             // load).  Shadowing the start-up value from here on is the whole mechanism: every window loop below
             // reads S_mtp, and the drafter's chain is simply not exhausted.
             const int S_mtp = req_spec > 0 ? std::clamp(req_spec, 2, S_mtp_max) : S_mtp_max;
+            // lookup=0: no prompt-lookup window for THIS request; the suffix drafter and the policy stay as they
+            // are, the source is simply never asked (a request whose answer is not a repeat of its prompt)
+            const bool req_suffix_ok = req_lookup != 0;
             std::string emb_path;
             if (geni && endp != nullptr) {
                 while (*endp == ' ') ++endp;
@@ -11277,7 +11282,7 @@ int main(int argc, char **argv) try {
             std::vector<int32_t> drafts(DS, 0), window((size_t) S), outv((size_t) S);
             std::vector<float> dprob(DS, 0.0f);
             std::vector<int32_t> sbuf((size_t) S, 0);
-            const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
+            const bool sfx_on = (o.suffix_draft > 0 || o.lookup_chain > 0) && req_suffix_ok;
             if (sfx_on) {
                 sfx.reset();
                 for (int64_t t : ids) sfx.append((int32_t) t);
@@ -11649,7 +11654,7 @@ int main(int argc, char **argv) try {
                     return v ? (float) std::atof(v) : 0.75f;
                 }();
                 auto pick_lookup = [&](PW& w, const int32_t* chain0) {
-                    if (o.suffix_draft <= 0 || w.seq == 0) return;
+                    if (!sfx_on || w.seq == 0) return;
                     const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
                     const int match = sfx.last_match();
                     if (k <= 0 || pl_sbuf[0] != chain0[0]) return;
@@ -11909,7 +11914,7 @@ int main(int argc, char **argv) try {
                         std::printf("T %d\n", (int) outp[(size_t) i]);
                         strata::core::progress_beat();
                         ++produced_n;
-                        if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
+                        if (sfx_on) sfx.append(outp[(size_t) i]);
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
                     std::fflush(stdout);
@@ -13428,7 +13433,7 @@ int main(int argc, char **argv) try {
         int64_t dfr_pos = 0;
         int32_t dfr_anchor = 0;
         auto defer_df2 = [&](int a_) -> bool {
-            if (!use_df2 || o.suffix_draft <= 0 || df2_skip_min <= 0) return false;
+            if (!use_df2 || !sfx_on || df2_skip_min <= 0) return false;
             const int ks = sfx.propose(o.spec - 1, sbuf.data());
             if (!strata::spec::skip_draft_for_lookup(true, df2_skip_min, ks, sfx.last_match())) return false;
             df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
@@ -13472,7 +13477,7 @@ int main(int argc, char **argv) try {
             if (first_window) T = 1;
             bool from_sfx = false;
             int sfx_match = 0;
-            if (o.suffix_draft > 0 && !first_window) {
+            if (sfx_on && !first_window) {
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
                 sfx_match = sfx.last_match();
                 if (k > 0 && (!draft_on || sbuf[0] == drafts[0])) {
@@ -13656,7 +13661,7 @@ int main(int argc, char **argv) try {
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
             std::printf("  (min draft probability %.2f)\n", o.spec_min_p);
         }
-        if (o.suffix_draft > 0)
+        if (sfx_on)
             std::printf("%-24s %lld windows, drafts accepted %lld of %lld\n", "suffix drafts", (long long) sfx_windows,
                         (long long) sfx_ok, (long long) sfx_drafts);
         if (o.lookup_chain > 0)

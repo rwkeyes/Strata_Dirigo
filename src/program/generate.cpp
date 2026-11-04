@@ -15190,6 +15190,7 @@ int main(int argc, char** argv) {
             std::string req_draft;   // draft=mtp|dflash2 (--draft auto): which drafter this request uses
             bool req_min_p_set = false;
             int req_spec = 0;        // spec=N: this request's draft depth (2..--spec; down only, see below)
+            int req_lookup = -1;     // lookup=0|1: this request's prompt-lookup windows (-1 = the start's)
             double req_pipe = -1.0;   // --prefill-pipe for this request (setup's calibration of a layer split)
             int req_aux_cpus = -1;   // aux_cpus=0|1: --aux-cpus for this request (-1 = the start-up value)
             // #2228: img_keys=<hex>,<hex>,... (GENI): each picture's key from the server (its normalized bytes' hash),
@@ -15239,6 +15240,7 @@ int main(int argc, char** argv) {
                     else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
                     else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
                     else if (key == "spec") req_spec = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "lookup") req_lookup = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
@@ -15307,6 +15309,10 @@ int main(int argc, char** argv) {
                 // check fewer of its drafts, which is where the depth costs and earns its time.
                 if (req_spec > 0) S_mtp = std::clamp(req_spec, 2, S_mtp_wide);
                 S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
+                // lookup=0: no prompt-lookup window for this request.  The suffix drafter and the policy stay as
+                // they are - the source is simply never asked, which is what a request whose answer is not a
+                // repeat of its prompt wants (the policy already measures that per window; this skips the try).
+                if (req_lookup == 0) S_look = 1;
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {

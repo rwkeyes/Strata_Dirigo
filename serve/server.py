@@ -1641,6 +1641,10 @@ class StrataEngine:
             if (isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer()
                     and 2 <= int(v) <= 32):
                 keys += f" spec={int(v)}"
+            # prompt-lookup windows for THIS request: 0 off, 1 as the engine was started (--suffix-draft)
+            v = tune.get("lookup")
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer() and int(v) in (0, 1):
+                keys += f" lookup={int(v)}"
             # a layer split's prompt chunks (--prefill-pipe): 0 off, 1 evened out, > 1 the rig's b/a in tokens
             v = tune.get("prefill_pipe")
             if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 262144.0:
@@ -4622,6 +4626,10 @@ class Service:
         self.code_tune_profiles: dict = {}
         self.code_tune_stats = {"labelled": {"code": 0, "prose": 0}, "applied": {"code": 0, "prose": 0},
                                 "shadowed": {"code": 0, "prose": 0}, "last": None}
+        # Thinking budget by prompt: a request that asks for a short direct answer does not pay for a thinking
+        # block (measured on this box: 313-405 reasoning characters before a one-line answer).  off | shadow | on.
+        self.thinking_policy = "off"
+        self.thinking_stats = {"direct": 0, "reason": 0, "applied": 0, "shadowed": 0, "last": None}
         # Request accounting for a calibration that attaches to a LIVE server: it has to prove the box is idle before
         # a sweep and that nothing arrived during one.  `totals["requests"]` already existed for /v1/status and was
         # never incremented; that is the counter now, so there is one number and not two.  `in_flight` is new.
@@ -5382,7 +5390,7 @@ class Service:
         (`spec_min_p`, `pcie_frac`); a kind with no profile is left alone."""
         self.code_tune_mode = mode if mode in ("off", "shadow", "on") else "off"
         self.code_tune_profiles = {k: {kk: float(vv) for kk, vv in (v or {}).items()
-                                      if kk in ("spec_min_p", "pcie_frac", "spec")}
+                                      if kk in ("spec_min_p", "pcie_frac", "spec", "lookup")}
                                   for k, v in (profiles or {}).items() if k in ("code", "prose")}
         if self.code_tune_mode != "off":
             print(f"[strata] code-tune: {self.code_tune_mode}, profile {self.code_tune_profiles or '{} (labels only)'}",
@@ -5429,6 +5437,46 @@ class Service:
         self.code_tune_stats["applied"][label.kind] += 1
         self._code_tune_say(f"{label} -> {setting}")
         return {**sampling, "strata_tune": {**have, **want}}
+
+    def set_thinking_policy(self, mode: str) -> None:
+        self.thinking_policy = mode if mode in ("off", "shadow", "on") else "off"
+        if self.thinking_policy != "off":
+            print(f"[strata] thinking policy: {self.thinking_policy}", flush=True)
+
+    def thinking_report(self) -> dict:
+        return {"mode": self.thinking_policy,
+                **{k: v for k, v in self.thinking_stats.items() if k != "last"}}
+
+    def apply_thinking_policy(self, messages, kwargs: dict) -> None:
+        """Turn thinking OFF for a request that asks for a short, direct answer - in place, before the prompt is
+        rendered, so the template and the parser agree (they read the same kwargs).
+
+        Never overrides a client: `enable_thinking: false` or any `reasoning_effort` is left exactly as sent, and a
+        code prompt keeps its thinking (a bug or a design question is where thinking earns its tokens).
+        """
+        if self.thinking_policy == "off":
+            return
+        if kwargs.get("enable_thinking") is False or "reasoning_effort" in kwargs:
+            return
+        try:
+            verdict = prompt_kind.wants_direct_answer(prompt_kind.messages_text(messages))
+        except Exception:                       # noqa: BLE001 - a classifier failure must not fail a request
+            return
+        self.thinking_stats[verdict.kind] += 1
+        if verdict.kind != "direct":
+            return
+        if self.thinking_policy == "shadow":
+            self.thinking_stats["shadowed"] += 1
+            if self.thinking_stats["last"] != str(verdict):
+                self.thinking_stats["last"] = str(verdict)
+                print(f"[strata] thinking policy: would turn thinking off ({verdict})", flush=True)
+            return
+        self.thinking_stats["applied"] += 1
+        if self.thinking_stats["last"] != str(verdict):
+            self.thinking_stats["last"] = str(verdict)
+            print(f"[strata] thinking policy: thinking off ({verdict})", flush=True)
+        kwargs.pop("reasoning_effort", None)
+        kwargs["enable_thinking"] = False
 
     def begin_request(self, path, req):
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
@@ -5696,6 +5744,7 @@ class Service:
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
+        self.apply_thinking_policy(messages, kwargs)   # before the render: the template and the parser share kwargs
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
@@ -7957,6 +8006,7 @@ def make_handler(svc: Service):
                     # `seen` only counts what its sampling admitted, which is a weaker statement)
                     report["requests"] = svc.request_counts()
                     report["code_tune"] = svc.code_tune_report()
+                    report["thinking"] = svc.thinking_report()
                     self._json(200, report)
                     return
             elif path == "/v1/status":
@@ -9264,7 +9314,7 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
         elif key == "strata_tune":           # a saved tuning's per-request settings (strata_control/presets.py)
             if not isinstance(value, dict):
                 raise SystemExit(f"[strata] config sampling.strata_tune={value!r}: expected an object")
-            out[key] = {k: v for k, v in value.items() if k in ("pcie_frac", "spec_min_p", "aux_cpus", "spec")}
+            out[key] = {k: v for k, v in value.items() if k in ("pcie_frac", "spec_min_p", "aux_cpus", "spec", "lookup")}
         elif key == "experimental_speed_projection":
             if not isinstance(value, bool):
                 raise SystemExit(f"[strata] config sampling.experimental_speed_projection={value!r}: expected true or "
@@ -9727,6 +9777,11 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     ap.add_argument("--auto-tune-budget", type=float, default=240.0,
                     help="with --auto-tune on: how many requests this session may carry an experimental value "
                          "(default 240; each arm request sits between two baseline requests)")
+    ap.add_argument("--thinking-policy", choices=["off", "shadow", "on"], default=None,
+                    help="do not pay for a thinking block on a request that asks for a short direct answer "
+                         "(extraction, formatting, translation, a one-word reply; serve/prompt_kind.py "
+                         "wants_direct_answer).  off (default) | shadow (log what it would do) | on.  A client's own "
+                         "reasoning_effort/enable_thinking is never overridden, and a code prompt keeps its thinking.")
     ap.add_argument("--code-tune", choices=["off", "shadow", "on"], default=None,
                     help="retune every request for the kind of answer its prompt asks for (serve/prompt_kind.py): "
                          "off (default), shadow (label each request and log what it would set; change nothing), "
@@ -10041,6 +10096,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     _ct = dict(_ct) if isinstance(_ct, dict) else {}
     svc.set_code_tune(a.code_tune or _ct.get("mode") or "off",
                       {k: v for k, v in _ct.items() if k in ("code", "prose") and isinstance(v, dict)})
+    _tp = cfg.get("thinking_policy")
+    svc.set_thinking_policy(a.thinking_policy or (_tp if isinstance(_tp, str) else "") or "off")
     if (cfg.get("arch") or "") == "deepseek41" and vision is None and a.engine == "strata":
         # DeepSeek-V4.1 reads pictures with the engine's own tower (--vision on, the default): no separate reader process.
         # `--vision off` in the config's args, or a pack without a tower, leaves svc.vision None: pictures are refused with the 400 as before.

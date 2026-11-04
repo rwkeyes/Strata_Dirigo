@@ -138,6 +138,19 @@ def classify(text: str) -> Label:
     return Label(CODE if score >= THRESHOLD else PROSE, score, reasons)
 
 
+def messages_text(messages, context_chars: int = 1200) -> str:
+    """The text a chat request is judged on: the LAST user turn, with the tail of the turn before it as context
+    ("explain what this does" is code when the thing before it was code)."""
+    turns = [m for m in (messages or []) if isinstance(m, dict)]
+    users = [m for m in turns if (m.get("role") or "").lower() == "user"]
+    if not users:
+        return ""
+    text = _content(users[-1])
+    if len(users) > 1:
+        text = _content(users[-2])[-context_chars:] + "\n" + text
+    return text
+
+
 def classify_messages(messages, context_chars: int = 1200) -> Label:
     """Label a chat request: the LAST user turn decides, with the tail of the turn before it as context.
 
@@ -168,3 +181,54 @@ def _content(message: dict) -> str:
                 out.append(part)
         return "\n".join(out)
     return ""
+
+
+# -----------------------------------------------------------------------------------------------------------
+# A second, narrower label: does this prompt want a SHORT DIRECT answer (so thinking is wasted)?
+#
+# Measured reason to have it: on this box a needle question spent 313-405 reasoning characters before answering
+# a single line, i.e. 25-50 % of the generated tokens on that request are thinking nobody reads.  The rule is
+# deliberately narrow and biased to "let it think": a request that asks for explanation, design or code keeps
+# its thinking, and anything ambiguous does too.
+# -----------------------------------------------------------------------------------------------------------
+
+_DIRECT_STRONG = re.compile(
+    r"(?:^|[^a-z])(?:reply|answer|respond).{0,40}?(?:only|just|one word|single word|word|number|numbers|value|name|"
+    r"id|json|yaml|csv|xml|yes or no|true or false)(?:[^a-z]|$)"
+    r"|(?:^|[^a-z])(?:extract|translate|convert|reformat|format|parse|transform).{0,60}?(?:json|yaml|csv|xml|"
+    r"markdown|number|value|name|id|email|date|address|french|german|spanish)(?:[^a-z]|$)"
+    r"|(?:^|[^a-z])(?:output|print|return|give me|give).{0,20}?(?:only|just)(?:[^a-z]|$)"
+    r"|(?:one[- ]word|single word|just the (?:value|name|number|answer|word|id)|only the (?:value|name|number|"
+    r"answer|word|id))"
+    r"|(?:^|[^a-z])what is the (?:value|name|number|id|price|date|version) of",
+    re.I)
+# a transformation of the text that was given (the payload may be code; the task is still mechanical)
+_TRANSFORM = re.compile(r"(?:^|[^a-z])(?:extract|translate|convert|reformat|format|parse|transform)(?:[^a-z]|$)", re.I)
+_REASONING = re.compile(
+    r"(?:^|[^a-z])(?:explain|why|how does|how do|prove|derive|design|compare|contrast|analy[sz]e|critique|evaluate|"
+    r"plan|step[- ]by[- ]step|walk me through|reason about|trade-?offs?|architecture|refactor|debug|implement|"
+    r"write (?:a|an|the|me)? ?(?:function|class|script|test|program|module))(?:[^a-z]|$)",
+    re.I)
+
+def wants_direct_answer(text: str) -> Label:
+    """A SHORT DIRECT answer request: extraction, formatting, translation, a one-word reply.
+
+    Returns a Label whose `kind` is "direct" or "reason" - the two names are what a caller logs, and the score
+    is positive only when the direct-reading evidence clearly outweighs the reasoning-reading evidence.  A code
+    prompt is never direct: a bug or a design question needs its thinking.
+    """
+    if not text or not text.strip():
+        return Label(PROSE, 0.0, {"empty": 0.0})
+    reasons: dict = {}
+    strong = len(_DIRECT_STRONG.findall(text))
+    reasoning = len(_REASONING.findall(text))
+    score = min(0.9, 0.55 * strong) - min(0.9, 0.45 * reasoning)
+    if strong:
+        reasons["asks for a value/format"] = 0.55 * min(strong, 2)
+    if reasoning:
+        reasons["asks for reasoning"] = -0.45 * min(reasoning, 2)
+    kind = classify(text)
+    if kind.kind == CODE and score > 0 and not _TRANSFORM.search(text):
+        score -= 0.5                      # code: keep the thinking even when the wording sounds direct
+        reasons["code prompt (keeps thinking)"] = -0.5
+    return Label("direct" if score >= 0.4 else "reason", round(score, 3), reasons)
