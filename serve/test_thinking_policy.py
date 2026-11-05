@@ -100,3 +100,51 @@ def test_report_shape():
     run(svc, DIRECT)
     rep = S.Service.thinking_report(svc)
     assert rep["mode"] == "shadow" and rep["direct"] == 1 and "last" not in rep
+
+
+# ---- the compute guard: the class of prompts that must NEVER lose their thinking -------------------------------
+# Added after a measured accuracy campaign: without it, "Is 91 divisible by 7?" answered "No" (it is 13x7) and
+# "Convert 2048 MiB to GiB" answered 1.9999999999999998. These are the prompts that must keep the scratchpad.
+COMPUTE = [
+    "Is 91 divisible by 7? Reply yes or no.",
+    "Convert 2048 MiB to GiB. Reply with the number only.",
+    "What percent of 250 is 40? Reply with the number only.",
+    "What is the average of 4, 9 and 17? Reply with the number only.",
+    "Which is larger, 0.8 or 0.75? Reply with the larger number only.",
+    "Reply with only the largest value: 3, 41, 12, 9",
+    "Return only one CSV line with these fields in order: host=buildbox port=8095 gpu=B70",
+    "Add these and reply with only the number: 17 + 25 + 8",
+]
+
+
+def test_compute_questions_are_never_suppressed():
+    svc = service("on")
+    for text in COMPUTE:
+        kw = run(svc, text)
+        assert "enable_thinking" not in kw, f"suppressed a compute question: {text!r} -> {kw}"
+
+
+def test_a_date_with_dashes_is_still_a_direct_answer():
+    """The guard deliberately does not treat a bare '-' as arithmetic, or every date would keep its thinking."""
+    svc = service("on")
+    kw = run(svc, "Reply with only the date.\n\nPublished on 2026-11-04.")
+    assert kw.get("enable_thinking") is False
+
+
+def test_a_server_filled_effort_does_not_disable_the_rule():
+    """The bug this guards: with_shared() writes reasoning_effort into the request before the policy runs, and the
+    policy read it as the client's own choice, so it silently never fired. `_effort_from_shared` marks the server's
+    default."""
+    svc = service("on")
+    kw = {}
+    S.Service.apply_thinking_policy(svc, messages(DIRECT), kw, req={"reasoning_effort": "medium",
+                                                                  "_effort_from_shared": True})
+    assert kw.get("enable_thinking") is False
+    assert "reasoning_effort" not in kw
+
+
+def test_a_client_effort_in_the_request_is_respected():
+    svc = service("on")
+    kw = {}
+    S.Service.apply_thinking_policy(svc, messages(DIRECT), kw, req={"reasoning_effort": "high"})
+    assert "enable_thinking" not in kw
