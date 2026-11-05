@@ -7,6 +7,7 @@ own examples would move the draft floor on the wrong requests, which is worse th
 from __future__ import annotations
 
 import sys
+import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -103,3 +104,31 @@ def test_prose_about_code_is_still_prose_when_nothing_is_asked():
             "approach beautiful, though I do not fully understand why spilling is unavoidable in some cases "
             "and what the trade-offs are for a large function with many live values.")
     assert PK.classify(text).kind == PK.PROSE, PK.classify(text)
+
+class MeasuredFailures(unittest.TestCase):
+    """The three prompts the accuracy campaign caught the suppressed arm answering WRONG (2026-11-04).
+
+    Each asks so directly that the wording alone reads "short answer", and each needs the scratchpad to be right:
+    the gate must keep their thinking. They are here so it cannot be relaxed back.
+    """
+
+    def test_divisibility_keeps_thinking(self):
+        self.assertEqual(PK.wants_direct_answer("Is 91 divisible by 7? Reply yes or no.").kind, "reason")
+
+    def test_unit_conversion_keeps_thinking(self):
+        self.assertEqual(PK.wants_direct_answer(
+            "Convert 2048 MiB to GiB. Reply with the number only.").kind, "reason")
+
+    def test_field_order_keeps_thinking(self):
+        self.assertEqual(PK.wants_direct_answer(
+            "Return only one CSV line with these fields in order: host=buildbox port=8095 gpu=B70").kind, "reason")
+
+    def test_plain_extraction_is_still_suppressed(self):
+        for text in ("Reply with only the invoice number.\n\nMemo: INV-4471 was issued on Tuesday.",
+                     "Reply with only the port.\n\nconfig: host=192.0.2.4 port=8095 retries=3",
+                     "Reply with only the email address.\n\nContact: Sam Rivera, someone@example.com."):
+            self.assertEqual(PK.wants_direct_answer(text).kind, "direct", text[:40])
+
+
+if __name__ == "__main__":
+    unittest.main()

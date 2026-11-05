@@ -204,6 +204,18 @@ _DIRECT_STRONG = re.compile(
     re.I)
 # a transformation of the text that was given (the payload may be code; the task is still mechanical)
 _TRANSFORM = re.compile(r"(?:^|[^a-z])(?:extract|translate|convert|reformat|format|parse|transform)(?:[^a-z]|$)", re.I)
+# MEASURED COST of getting this wrong (accuracy campaign 2026-11-04, 26 prompts x 3 rounds x 2 arms): with the
+# scratchpad suppressed, "Is 91 divisible by 7? Reply yes or no." answered "No" (it is: 13 x 7), "Convert 2048 MiB
+# to GiB" answered 1.9999999999999998, and a CSV row came out in the wrong field order. Those three prompts took
+# the lever from 88.5 % to 76.9 % correct. So anything that has to COMPUTE or ORDER keeps its thinking, however
+# directly its wording asks for the answer. Extraction still gets suppressed; arithmetic does not.
+_COMPUTE = re.compile(
+    r"(?:^|[^a-z])(?:divisible|modulo|remainder|percent(?:age)?|average|mean|sum|product|difference|largest|"
+    r"smallest|larger|smaller|greater|less than|how many|how much|how long|how far|how often|count|counts|"
+    r"per (?:second|minute|hour|day|token)|in order|ordered|fields in|columns in|sorted|convert)(?:[^a-z]|$)"
+    r"|\b(?:mib|gib|kib|mb|gb|kb|bytes?|seconds?|minutes?|hours?|days?)\b"   # a UNIT means a conversion
+    r"|\d\s*[+*/x\u00d7\u00f7]\s*\d",                     # 17 + 25, 45 x 12 - not '-' (dates look like that)
+    re.I)
 _REASONING = re.compile(
     r"(?:^|[^a-z])(?:explain|why|how does|how do|prove|derive|design|compare|contrast|analy[sz]e|critique|evaluate|"
     r"plan|step[- ]by[- ]step|walk me through|reason about|trade-?offs?|architecture|refactor|debug|implement|"
@@ -222,11 +234,14 @@ def wants_direct_answer(text: str) -> Label:
     reasons: dict = {}
     strong = len(_DIRECT_STRONG.findall(text))
     reasoning = len(_REASONING.findall(text))
-    score = min(0.9, 0.55 * strong) - min(0.9, 0.45 * reasoning)
+    compute = len(_COMPUTE.findall(text))
+    score = min(0.9, 0.55 * strong) - min(0.9, 0.45 * reasoning) - min(0.9, 0.6 * compute)
     if strong:
         reasons["asks for a value/format"] = 0.55 * min(strong, 2)
     if reasoning:
         reasons["asks for reasoning"] = -0.45 * min(reasoning, 2)
+    if compute:
+        reasons["needs arithmetic/ordering"] = -0.6 * min(compute, 2)
     kind = classify(text)
     if kind.kind == CODE and score > 0 and not _TRANSFORM.search(text):
         score -= 0.5                      # code: keep the thinking even when the wording sounds direct
