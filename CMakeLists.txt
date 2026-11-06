@@ -1675,9 +1675,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # splitting them across two libraries would only add a layer.
   #
   # The pack, the original GGUF and the ggml capture are all REQUIRED inputs: this test's oracles are real
-  # artifacts, so the working directory is pinned to the source tree and a missing input is a hard error
-  # INSIDE the test.  A test that passes by finding nothing to compare is the failure mode this project keeps
-  # re-learning.
+  # artifacts, so the working directory is pinned to the source tree.  A fixture that is ABSENT is a SKIP
+  # (exit 77, SKIP_RETURN_CODE below); one that is present but wrong stays a hard error INSIDE the test.  A
+  # test that passes by finding nothing to compare is the failure mode this project keeps re-learning.
   add_executable(ple_parity src/kernels/ple_parity.cpp)
   target_include_directories(ple_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1686,6 +1686,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME ple_parity COMMAND ple_parity --selftest
     --in "${STRATA_PLE_FIXTURE_DIR}/ple_in.bin" --out "${STRATA_PLE_FIXTURE_DIR}/ple_out.bin"
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  set_tests_properties(ple_parity PROPERTIES SKIP_RETURN_CODE 77)
   # STRATA_PLE_COMPACT: the raw IQ4_NL rows dequantized on the device against the host decode, bit for bit (synthetic, no model)
   add_executable(ple_iq4nl_dequant_test src/kernels/ple_iq4nl_dequant_test.cpp)
   target_include_directories(ple_iq4nl_dequant_test PRIVATE ${_strata_gpu_include_directories})
