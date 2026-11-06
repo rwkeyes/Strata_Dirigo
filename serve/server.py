@@ -288,6 +288,20 @@ def focused_recovery_prompt(tok, ids, generated):
 
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often (#1619)
+def _lever_say(stats: dict, what, line: str, tag: str) -> bool:
+    """Print `line` only when the decision CHANGED: a line per request would be as noisy as the engine's log.
+
+    Returns True when it printed.  Module level, not a method: the levers are also exercised on a stub service.
+    """
+    if what == stats.get("last"):
+        return False
+    stats["last"] = what
+    print(f"[strata] {tag}: {line}", flush=True)
+    return True
+
+
+LEVER_MODES = ("off", "shadow", "on")   # a per-request lever is a no-op, a labeller, or in force
+TUNE_PROMPT_TAIL = 8192                 # chars of the prompt a per-request retune classifies (the tail is the ask)
 KEEPALIVE_S = 10.0          # a held-back tool argument leaves the stream quiet: ping at least this often
 # Anthropic clients add /v1/messages to their base URL themselves. A base URL that already ends in /v1 (copied from an OpenAI-style
 # setup) makes them post /v1/v1/messages; these two paths mean the same as the real ones. Nothing else is aliased.
@@ -5706,10 +5720,15 @@ class Service:
             idle = round(time.time() - self.last_request_at, 1) if self.last_request_at else None
             return {"served": self.totals.get("requests", 0), "busy": self.in_flight, "idle_s": idle}
 
+    @staticmethod
+    def _mode(mode: str) -> str:
+        """The three states a per-request lever can be in; anything else is off (a typo must not enable a lever)."""
+        return mode if mode in LEVER_MODES else "off"
+
     def set_code_tune(self, mode: str, profiles: dict | None = None) -> None:
         """Turn on the per-request retune.  `profiles` is {kind: {key: value}} with the engine's per-request keys
         (`spec_min_p`, `pcie_frac`); a kind with no profile is left alone."""
-        self.code_tune_mode = mode if mode in ("off", "shadow", "on") else "off"
+        self.code_tune_mode = self._mode(mode)
         self.code_tune_profiles = {k: {kk: float(vv) for kk, vv in (v or {}).items()
                                       if kk in ("spec_min_p", "pcie_frac", "spec", "lookup")}
                                   for k, v in (profiles or {}).items() if k in ("code", "prose")}
@@ -5722,11 +5741,7 @@ class Service:
                 **{k: v for k, v in self.code_tune_stats.items() if k != "last"}}
 
     def _code_tune_say(self, what: str) -> None:
-        """One line per CHANGE of decision: a per-request line would be as noisy as the engine's own log."""
-        if what == self.code_tune_stats.get("last"):
-            return
-        self.code_tune_stats["last"] = what
-        print(f"[strata] code-tune: {what}", flush=True)
+        _lever_say(self.code_tune_stats, what, what, "code-tune")
 
     def code_tune_sampling(self, ids, sampling: dict) -> dict:
         """Retune THIS request for the kind of answer its prompt asks for.
@@ -5738,7 +5753,7 @@ class Service:
         if self.code_tune_mode == "off" or not ids:
             return sampling
         try:
-            text = self.tok.decode(list(ids)[-8192:], errors="replace")
+            text = self.tok.decode(list(ids)[-TUNE_PROMPT_TAIL:], errors="replace")
             label = prompt_kind.classify(text)
         except Exception:                       # noqa: BLE001 - a decode or classify failure must not fail a request
             return sampling
@@ -5760,7 +5775,7 @@ class Service:
         return {**sampling, "strata_tune": {**have, **want}}
 
     def set_thinking_policy(self, mode: str) -> None:
-        self.thinking_policy = mode if mode in ("off", "shadow", "on") else "off"
+        self.thinking_policy = self._mode(mode)
         if self.thinking_policy != "off":
             print(f"[strata] thinking policy: {self.thinking_policy}", flush=True)
 
@@ -5810,14 +5825,10 @@ class Service:
             return
         if self.thinking_policy == "shadow":
             self.thinking_stats["shadowed"] += 1
-            if self.thinking_stats["last"] != str(verdict):
-                self.thinking_stats["last"] = str(verdict)
-                print(f"[strata] thinking policy: would turn thinking off ({verdict})", flush=True)
+            _lever_say(self.thinking_stats, str(verdict), f"would turn thinking off ({verdict})", "thinking policy")
             return
         self.thinking_stats["applied"] += 1
-        if self.thinking_stats["last"] != str(verdict):
-            self.thinking_stats["last"] = str(verdict)
-            print(f"[strata] thinking policy: thinking off ({verdict})", flush=True)
+        _lever_say(self.thinking_stats, str(verdict), f"thinking off ({verdict})", "thinking policy")
         kwargs.pop("reasoning_effort", None)
         kwargs["enable_thinking"] = False
 
@@ -5845,9 +5856,8 @@ class Service:
             return sampling
         tune["spec"] = self.short_spec
         self.short_spec_stats["applied"] += 1
-        if self.short_spec_stats["last"] != max_new:
-            self.short_spec_stats["last"] = max_new
-            print(f"[strata] short-answer depth: spec {self.short_spec} (max_tokens {max_new})", flush=True)
+        _lever_say(self.short_spec_stats, max_new,
+                  f"spec {self.short_spec} (max_tokens {max_new})", "short-answer depth")
         out = dict(sampling)
         out["strata_tune"] = tune
         return out
