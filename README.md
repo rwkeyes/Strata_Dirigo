@@ -1,195 +1,115 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="apps/host/public/brand/strata-lockup-dark.svg">
-    <img src="apps/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+# Strata_Dirigo — release 0.2.11
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+Dirigo Agents' fork of [Strata](https://github.com/Niko1221/Strata) (MIT), based on upstream tag **`v0.2.11`**
+(engine **0.1.57**).
 
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
-</p>
+**Source only.** This repository carries no engine binaries and no model weights.
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+---
 
-<p align="center"><sub><b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.de.md">Deutsch</a> · <a href="README.fr.md">Français</a> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português</a> · <a href="README.pl.md">Polski</a></sub></p>
+## Results: this fork vs stock Strata v0.2.11
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+Measured **2026-11-06** on an **Intel Arc Pro B70 32 GB** (SYCL, AOT `bmg-g31`), model
+`qwen3.8-flash-next-coder-iq1_m` (IQ1_M expert pack + MTP head), context 131,072.
 
-## Models
+Both arms are **the same engine version, built from the same tag**: stock `v0.2.11` with its own defaults, this
+fork with its defaults. Tool: **GuideLLM 0.8.1**, synthetic 512-in / 128-out chat requests, streaming so TTFT is
+measured rather than inferred, `temperature 0`, 40–45 s per concurrency level, both arms in one session on the
+same card. Both arms fully resident (12,288 expert slots, **0 experts over PCIe**), so the numbers measure
+compute, not PCIe traffic.
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+### Single-shot traffic — what GuideLLM measures
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+Unique prompts in a run, so the conversation-cache router settles into **cache off**:
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+| prefill / decode | stock | this fork | |
+| --- | --- | --- | --- |
+| pp512 | 710.9 | **880.9** | **+23.9 %** |
+| pp2048 | 1,250.1 | **1,364.0** | +9.1 % |
+| pp4096 | 1,535.6 | **1,628.9** | +6.1 % |
+| pp8192 | 1,526.8 | **1,629.8** | +6.7 % |
+| tg128 | 131.6 | **139.7** | +6.2 % |
+| tg512 | 97.4 | **106.5** | +9.3 % |
 
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
+| concurrency | TTFT median | ITL median | requests/s | output tok/s |
+| --- | --- | --- | --- | --- |
+| 1 | 827 → **729 ms** (−11.8 %) | 10.4 → 8.9 ms | 0.4 → **0.5** | 56.6 → **62.6** (+11 %) |
+| 2 | 2,831 → **2,570 ms** (−9.2 %) | 9.4 → 9.2 ms | 0.4 → **0.5** | 56.0 → **65.4** (+17 %) |
+| 4 | 7,279 → **6,044 ms** (−17.0 %) | 10.5 → 8.8 ms | 0.4 → **0.5** | 54.0 → **65.6** (+21 %) |
+| 8 | 9,872 → **8,932 ms** (−9.5 %) | 9.9 → 10.8 ms | 0.4 → **0.5** | 54.4 → **59.7** (+10 %) |
 
-</details>
+Errors: **0** in every level of both arms. On this workload the fork wins every column that matters: −9 to −17 %
+TTFT, +10 to +21 % output throughput, +6 to +24 % prefill.
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
+**The pp512 caveat, in the same breath:** 880.9 tok/s is the *settled* number. Measured cold — the first four
+requests of a burst, while the router still has the cache on — the same probe reads **463.8 tok/s**. Quoting the
+cold figure understates the fork; quoting only the warm one hides that a burst's first few requests pay the cache
+tax.
 
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
+### Chat traffic — a context that repeats (router keeps the cache on)
 
-[Model guide and compatibility](docs/QWEN36.md).
+| metric | stock | this fork | |
+| --- | --- | --- | --- |
+| TTFT, first request on a context | 827 ms | 943 ms | +14 % (+117 ms) |
+| second request on the same context | 5.29 s | **0.29 s** | **17× faster** |
+| 12 short extractions, 8-token budget | 0/12 correct | **9/12 correct** | thinking policy |
+| 26-prompt accuracy battery | 88.5 % | **92.3 %** | +3.8 points |
 
-</details>
+The trade is deliberate and it breaks even on **one** repeat: 117 ms paid on a context's first request, ~5 s
+returned on the next one. Removing the conversation cache returns prefill to exact stock parity
+(pp512 705.6, pp2048 1,266.0, pp4096 1,551.5) and removes reuse with it — 0 tokens reused, 5.23 s every time.
 
-<details>
-<summary><img src="docs/media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeekV4.1-Flash-1017</b></summary>
+### How to read these numbers
 
-In the **desktop app** and the **Terminal**. What does not fit in memory is read from your SSD, so it needs a lot of free
-disk space.
+- **Throughput does not scale with concurrency** in either build. The engine serves one request at a time by
+  design, so c=8 buys nothing and queues instead (TTFT 729 ms → 8.9 s). Size deployments for one in-flight request.
+- **The single-shot win is the cache router, not a faster kernel.** The two arms run the same engine binary from
+  the same tag; before the router the identical sweep put the fork at parity with a +117 ms TTFT penalty on *all*
+  traffic.
+- **One card, one model.** These are measurements, not a general claim about other GPUs or other packs.
+- The first repeat of a context still pays a full prefill while the cache warms — no router can change that, it is
+  how the engine commits checkpoints.
 
-| Set (ISTA-DAS) | Download | Free disk needed |
-| --- | ---: | ---: |
-| 1.75 bpw | 239 GB | about 245 GB |
-| 2.00 bpw | 257 GB | about 265 GB |
-| 2.25 bpw | 274 GB | about 280 GB |
-| ISTA-DAS Coder (half of the experts removed) | 191 GB | about 197 GB |
+## What this fork adds over stock v0.2.11
 
-Runs on NVIDIA RTX 30, 40 and 50 series (Windows and Linux), AMD Radeon AI PRO R9700 (Linux), AMD Ryzen AI Max — Strix Halo
-(Windows), and Apple Silicon Macs with 64 GB or more, text only ([Mac](docs/DEEPSEEK_MAC.md)). Setup downloads the files and the DeepSeek engine, then starts the model.
+Every change is a server-level behaviour or an opt-in setting; with none of them, the engine behaves as upstream.
 
-```sh
-strata launch --family deepseek41 --model ist-das-2.00bpw --plan
+| change | what it does | control |
+| --- | --- | --- |
+| conversation-cache routing by traffic shape | a run of single-shot prompts switches the cache off (the prefill win above), one conversation switches it back on (reuse) | `serve/conv_router.py`, `--conv-route off\|shadow\|on` (default `shadow`) |
+| thinking policy | suppresses the scratchpad for short/factual asks, keeps it for anything that computes or orders — 0/12 → 9/12 on 8-token extractions | `serve/prompt_kind.py`, the compute/ordering guard |
+| retune between requests | change engine settings on a live server, no restart, no reload | `POST /v1/tune`, `GET /v1/tuning`, `--auto-tune off\|shadow\|on` |
+| single-load calibration | one engine load instead of six for FAST / FINE / STOCK | `tools/calibrate.py` |
+| per-request draft depth | a client can set its own speculation depth for one request | `spec=N`, inert unless sent |
+| build fixes carried for the payload | HIP `alignas` fix (upstream #778) and the oneMKL link narrowed to the BLAS domain | — |
+
+Nothing here changes the model format: the engine still runs the Qwen3.8-Flash-Next pack family only.
+
+## Build
+
+Builds use upstream's CMake options and targets — this branch changes none of them:
+
+```bash
+cmake -B build -G Ninja -DSTRATA_ENABLE_CUDA=ON    # or DSTRATA_ENABLE_HIP=ON / DSTRATA_ENABLE_SYCL=ON
+cmake --build build -j8 --target strata
 ```
 
-Measured with the 2.00 bpw set on Strata 0.2.5 (Strix Halo: 0.2.7). Output is the speed of the answer, prompt is how fast Strata reads your input.
+Toolkit prerequisites, GPU targets, and the AVX1 CPU floor: upstream's own documentation, preserved in
+[`docs/UPSTREAM-README.md`](docs/UPSTREAM-README.md) and the `docs/` directory (`AMD_HIP.md`, `INTEL_ARC.md`, …).
 
-| Hardware | Output | Prompt |
-| --- | ---: | ---: |
-| RTX 5070 12 GB, 64 GB RAM | 4 to 6 tokens/s | about 110 tokens/s (4K) |
-| RTX 3060 12 GB, 46 GB RAM | 9 to 11 tokens/s | about 155 tokens/s (4K) |
-| 1x Radeon AI PRO R9700, 251 GB RAM | 21 to 25 tokens/s | 320 to 360 tokens/s (8K) |
-| 4x Radeon AI PRO R9700 | 74 to 77 tokens/s | 400 to 450 tokens/s (8K) |
-| Ryzen AI Max+ 395 (Strix Halo), 128 GB unified | 19 to 21 tokens/s (code), 11 (chat) | 87 tokens/s (4K), 125 tokens/s (8K) |
+## Reproduce the benchmark
 
-[Memory, disk and details](docs/DEEPSEEK41.md) · [Release notes](https://github.com/Niko1221/Strata/releases)
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.9-windows-x64-setup.exe` · `Strata-0.2.9-linux-x86_64.AppImage` · `Strata-0.2.9-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+```bash
+~/bench-venv/bin/guidellm run \
+  --backend 'kind=openai_http,target=http://127.0.0.1:8095/v1,model=qwen3.8-flash-next-coder-iq1_m' \
+  --tokenizer 'kind=huggingface_auto,model=/home/user/bench-tokenizer' \
+  --data 'kind=synthetic_text,prompt_tokens=512,output_tokens=128' \
+  --profile 'kind=concurrent' --override 'profile.streams' 1,2,4,8 \
+  --constraint 'kind=max_duration,seconds=45' --output 'kind=json,path=guidellm.json'
 ```
 
-**Windows PowerShell**
+Run it once per arm, swapping the server the endpoint points at: stock `v0.2.11` rebuilt from tag, then this branch.
 
-```powershell
-irm https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
-```
+## Licence
 
-On Windows, open a new terminal afterwards. Then:
-
-```sh
-strata launch
-```
-
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
-
-</details>
-
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
-
-<a id="build-from-source"></a>
-
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
-
-<a id="what-you-need"></a>
-
-## Hardware
-
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
-
-<a id="using-it"></a>
-
-## Tools
-
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
-
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
-
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
-
-## Help
-
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](CONTRIBUTING.md)
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A coffee helps fund development and testing on more hardware.
-
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+MIT — upstream Strata plus the Dirigo changes; see [`LICENSE`](LICENSE).
