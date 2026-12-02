@@ -43,13 +43,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import platform
 import re
 import statistics
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from strata_control.sysinfo import machine as _host_machine, system as _host_system   # not platform.*: it hangs on Windows
 
 # ---------------------------------------------------------------------------------------------------- the settings
 #
@@ -341,7 +342,7 @@ class AutoTuner:
 
     # --------------------------------------------------------------------------------------------- plumbing
     def _hardware_key(self) -> str:
-        bits = [platform.system(), platform.machine(), str(self.cfg.get("backend") or ""),
+        bits = [_host_system(), _host_machine(), str(self.cfg.get("backend") or ""),
                 str(self.cfg.get("exe") or "")]
         try:
             for line in Path("/proc/cpuinfo").read_text().splitlines():
