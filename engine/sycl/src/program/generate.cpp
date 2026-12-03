@@ -10294,6 +10294,10 @@ int main(int argc, char **argv) try {
                 } else if (known && k == "short_read") {
                     o.short_read = (int64_t) v;
                     applied += " short_read=" + std::to_string((long long) o.short_read);
+                                } else if (known && k == "loop_passes") {
+                    if ((int) v == 1) applied += " loop_passes=1";
+                    else refused += " loop_passes=" + std::to_string((int) v) +
+                                    "(this engine has no looped adapter, so only 1 is a real depth)";
                 } else {
                     refused += " " + kv + "(unknown key, or a value it cannot take)";
                 }
