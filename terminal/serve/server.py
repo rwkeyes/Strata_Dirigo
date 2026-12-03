@@ -1463,7 +1463,14 @@ class StrataEngine:
                         applied[k] = int(v) if v.lstrip("-").isdigit() else float(v)
                     except ValueError:                      # e.g. a note glued to the value
                         applied[k] = v
-                refused = [t for t in tail.replace("(", " ").replace(")", " ").split() if "=" in t]
+                # keep each refusal WITH the reason the engine glued to it ("key=value(some reason)").
+                # Splitting on the parentheses (the old shape) threw that reason away and left the
+                # operator with a bare "key=value" and no idea what the engine objected to.
+                refused = []
+                for part in tail.split(") "):
+                    part = part.strip().rstrip(")")
+                    if "=" in part:
+                        refused.append(part + ")" if "(" in part else part)
                 return {"applied": applied, "refused": refused}
 
     def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
