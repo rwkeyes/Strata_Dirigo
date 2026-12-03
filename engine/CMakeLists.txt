@@ -744,19 +744,30 @@ strata_gpu_engine()
 # (serve/server.py: hip_auto_devices), and the payload's smoke tests use load/overlap, so they
 # stay.  Same definitions as the 0.2.12 carry.
 if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
-  add_executable(strata-device src/core/device_main.cpp)
-  target_link_libraries(strata-device PRIVATE strata_core)
+  # 0.2.24's strata_gpu_engine() defines these four itself, so on a CUDA/HIP configure the carry's
+  # copies collided ("add_executable cannot create target ... already exists"). Define only what is
+  # still missing - on SYCL none of them exist and the carry keeps doing the whole job.
+  if(NOT TARGET strata-device)
+    add_executable(strata-device src/core/device_main.cpp)
+    target_link_libraries(strata-device PRIVATE strata_core)
+  endif()
 
-  add_executable(strata-load src/core/load_main.cpp)
-  target_link_libraries(strata-load PRIVATE strata_core strata_kernels)
+  if(NOT TARGET strata-load)
+    add_executable(strata-load src/core/load_main.cpp)
+    target_link_libraries(strata-load PRIVATE strata_core strata_kernels)
+  endif()
 
-  add_executable(strata-concurrent src/core/concurrent_main.cpp)
-  target_include_directories(strata-concurrent PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(strata-concurrent PRIVATE strata_core strata_kernels ${_strata_gpu_runtime_target})
+  if(NOT TARGET strata-concurrent)
+    add_executable(strata-concurrent src/core/concurrent_main.cpp)
+    target_include_directories(strata-concurrent PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(strata-concurrent PRIVATE strata_core strata_kernels ${_strata_gpu_runtime_target})
+  endif()
 
-  add_executable(strata-overlap src/core/overlap_main.cpp)
-  target_include_directories(strata-overlap PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(strata-overlap PRIVATE strata_core strata_kernels ${_strata_gpu_runtime_target})
+  if(NOT TARGET strata-overlap)
+    add_executable(strata-overlap src/core/overlap_main.cpp)
+    target_include_directories(strata-overlap PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(strata-overlap PRIVATE strata_core strata_kernels ${_strata_gpu_runtime_target})
+  endif()
 endif()
 
 strata_cpu_kernels()
