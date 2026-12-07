@@ -128,3 +128,6 @@ node_modules/
 # serve/autotune.py writes its state and proposals next to the run config
 tuning-*.json
 /tuning-proposals.json
+
+# per-box runtime data (expert profile, draft vocab); generated, never shipped
+/data/
