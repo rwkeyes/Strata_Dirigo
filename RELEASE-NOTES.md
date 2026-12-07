@@ -41,8 +41,12 @@ Quality (143-case v3 battery): **127/143 (89 %)** with int8 KV, **128/143 (90 %)
 * `ctest`: **83 % passed, 19 failed of 113** — all `native_expert_parity_new_*` (kernel-parity fixtures that
   need quant pairs this box does not hold), identical to the 0.2.23 tree and to the v0.2.24 stock tree; no new
   failure.
+* **Serve suite: 2 528 tests, OK, 27 skipped, 0 failed** (`python -m unittest discover -s terminal/serve`,
+  922 s on this box).
 * Carry unit tests (`test_conv_router`, `test_short_spec`, `test_thinking_policy`, `test_code_tune`,
-  `test_autotune`): see the run recorded with the release.
+  `test_autotune`): **63 passed**, 0.4 s.
+* The 19 ctest failures are the documented pre-existing kernel-parity fixtures, not regressions from this
+  merge: the 0.2.23 fork tree on this box fails the same 19 (83 %, 268.5 s against 266.9 s).
 
 ## What this is not
 
