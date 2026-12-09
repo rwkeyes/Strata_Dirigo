@@ -8,7 +8,7 @@ but absent from the branch; **BLOCKED** = measured but not carried.
 | C1 | prompt classifier (`short_answer` / thinking decisions) | `terminal/serve/prompt_kind.py`, `test_prompt_kind.py` | serve | config `--thinking-policy`, `--short-answer` | all | classifier tests | KEPT |
 | C2 | thinking policy: skip thinking on direct-answer prompts | `terminal/serve/server.py` | serve | `--thinking-policy` (opt-in) | all | prior notes: 0/6 → 5/6 answers at a 24-token budget, 0.72 → 0.50 s wall | KEPT |
 | C3 | short-answer policy (spec depth by prompt shape) | `terminal/serve/server.py`, `test_short_spec.py` | serve | `--short-answer` | all | **prior notes: −5.8 % on the 32-token code lane** → keep the code, default OFF | KEPT |
-| C4 | per-request draft depth + lookup off | `engine/src/program/generate.cpp`, `engine/sycl/src/program/generate.cpp`, server | engine + serve | request fields `spec=`, `lookup=` | all (both C++ trees) | engine-level; needs per-arch re-measure | KEPT |
+| C4 | per-request draft depth + lookup off | `engine/src/program/generate.cpp`, `engine/sycl/src/program/generate.cpp`, server | engine + serve | request fields `spec=`, `lookup=` | **generic `strata` engine only** — not linked into `strata-inkling` (see below) | engine-level; needs per-arch re-measure | KEPT |
 | C5 | conversation-cache routing | `terminal/serve/conv_router.py`, `test_conv_router.py`, server | serve + engine TUNE | `--conv-route on` | all | needs the engine's TUNE channel | KEPT |
 | C6 | autotune (shadow tuner) | `terminal/serve/autotune.py` (731), `test_autotune.py` | serve | config `code_tune` = dict | all | shadow mode only; never promotes silently | KEPT |
 | C7 | code-lane tuning | `terminal/serve/server.py`, `test_code_tune.py` | serve | config `code_tune` (dict, not string) | all | — | KEPT |
@@ -29,6 +29,23 @@ but absent from the branch; **BLOCKED** = measured but not carried.
   `0bf690c8b` unrenderable-prefix tolerance) come from the tag, so they are in the base rather than
   the carry — but note `strata-inkling` **ignores `--vision-reader`** (its pictures are read as
   before), and the `/dev/kfd` probe (C15) makes `strata-device` optional, so C10's role differs per box.
+
+## Engine support on our model (checked 2026-12-09, v0.2.29 tree)
+
+The serve levers were written for the generic `strata` engine line (Qwen/llama). Against
+**`strata-inkling`** the support is not there, so several entries above are inert for our
+deployment and must not be credited with a win:
+
+| capability the lever needs | inkling2 has it? | consequence |
+|---|---|---|
+| per-request `spec=` / `lookup=` (`program/generate.cpp`) | **no** — `req_spec`/`req_lookup` appear nowhere in `engine/src/inkling2/`, and that TU is not linked into `strata-inkling` | **C4 is inert for our model.** It is live only for the generic engine |
+| engine TUNE channel (`strata_tune`) | **no** — no `TUNE` handling in `engine/src/inkling2/` | **C5, C6, C7 cannot act on the engine.** `/v1/tuning` on production reports `"strata": {}`, `mode: shadow`, `seen: 0` — the tuner observes and proposes, nothing is applied |
+| server-side thinking level | **yes** — the start line reports `thinking level: low (the Inkling default …)` | C2's thinking half is real for inkling; its spec half is not |
+
+What this means for "keep what improves performance": for the inkling deployment the real carries
+are **C8, C10, C11, C12, C13** (engine/build) plus the server's own work (caching, vision, API);
+C1–C7 are worth keeping in the fork for the engines they were built for, but they are not evidence
+of anything on this model.
 
 ## Open questions the measurements must answer
 
