@@ -56,6 +56,12 @@ would configure and compile at all:
 | device image | `spir64_gen` (AOT for bmg-g31) |
 | **oneMKL narrowing (C13)** | `DT_NEEDED` lists **only `libmkl_sycl_blas.so.6`** — the carry's narrowed link is in effect on 0.2.29, not upstream's eight domains |
 
+**No speed measurement on this backend, deliberately.** The B70 serves a different engine on a
+different model (Qwen3.8-Flash-Next IQ1_M with streamed experts), so a bench there would compare two
+different products rather than two builds of ours. The only carried change reaching SYCL is C13,
+which narrows the linked oneMKL domains — a payload-size change with no kernel effect (proven by the
+`DT_NEEDED` list above), so there is nothing on this backend to measure for "does it degrade".
+
 ## What this means for "on only where it does not degrade"
 
 | change | HIP gfx11 | CUDA | SYCL | gating |
