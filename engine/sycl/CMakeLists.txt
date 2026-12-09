@@ -19,6 +19,16 @@ else()
   set(STRATA_SYCL_VERSION 0.1.40.2)
 endif()
 project(strata_sycl VERSION ${STRATA_SYCL_VERSION} LANGUAGES C CXX)
+
+
+# The verify/batch window is a compile-time constant (include/strata/kernels/window_limits.hpp).
+# The top-level engine project defines STRATA_VERIFY_MAX_T with add_compile_definitions AFTER
+# add_subdirectory(sycl), so this subtree never inherits it and a clean SYCL build fails on
+# kWindowMaxT being undeclared. The SYCL engine keeps the documented narrow window of 8.
+if (NOT DEFINED STRATA_SYCL_VERIFY_MAX_T)
+  set(STRATA_SYCL_VERIFY_MAX_T 8)
+endif()
+add_compile_definitions(STRATA_VERIFY_MAX_T=${STRATA_SYCL_VERIFY_MAX_T})
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/strata_symbols.cmake)   # -DSTRATA_KEEP_SYMBOLS=ON: host debug information, same machine code
 set(STRATA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 include(${STRATA_ROOT}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name> (default flash_next, no flag added)
