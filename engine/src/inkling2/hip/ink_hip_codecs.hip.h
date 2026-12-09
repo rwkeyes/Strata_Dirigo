@@ -2906,6 +2906,34 @@ struct GpuExpertDesc {
 // Stage 1: Fused w13 + SITU across all (b, k) active expert selections (ZERO host sync!)
 // Wave-6: LDS-cached sX[D] (4.6 KB shared by all 8 waves) + 1 KB SF4 LUT + zero-switch S2_K/S3_K hot loops!
 // Grid: ((inter + 3) / 4, B * top_k), Block: 256 (8 waves = 4 pairs of (even=gate, odd=up)!)
+// S3_K 3-bit decode through a 64-entry shared table.
+// index = (2 lo bits, 2 lo bits) | (2 hi bits) << 4  ->  two decoded halves (q*2-7 each).
+// Bit-identical to decode_sk_8_unscaled_f16(payload, CODE_S3_K, j0); it just replaces
+// ~6 integer ALU ops per weight with one shared-memory read per weight pair. 256 B per block.
+__device__ __forceinline__ void build_sk3_pair_lut(uint32_t* lut) {
+    const int i = threadIdx.x;
+    if (i >= 64) return;
+    const uint32_t lo4 = static_cast<uint32_t>(i) & 0xFu;
+    const uint32_t hi2 = (static_cast<uint32_t>(i) >> 4) & 0x3u;
+    const uint32_t q0 = (lo4 & 3u) | (((hi2 >> 0) & 1u) << 2);
+    const uint32_t q1 = ((lo4 >> 2) & 3u) | (((hi2 >> 1) & 1u) << 2);
+    const hv2 h = {static_cast<half_t>(static_cast<int>(q0 << 1) - 7),
+                   static_cast<half_t>(static_cast<int>(q1 << 1) - 7)};
+    lut[i] = __builtin_bit_cast(uint32_t, h);
+}
+
+__device__ __forceinline__ uint4 decode_sk3_8_lut(const uint32_t* lut, const uint8_t* payload, int j0) {
+    const uint32_t lo = *reinterpret_cast<const uint16_t*>(payload + (j0 >> 2));
+    const uint32_t hi = payload[64 + (j0 >> 3)];
+    uint4 w;
+    w.x = lut[((lo      ) & 0xFu) | (((hi      ) & 0x3u) << 4)];
+    w.y = lut[((lo >>  4) & 0xFu) | (((hi >>  2) & 0x3u) << 4)];
+    w.z = lut[((lo >>  8) & 0xFu) | (((hi >>  4) & 0x3u) << 4)];
+    w.w = lut[((lo >> 12) & 0xFu) | (((hi >>  6) & 0x3u) << 4)];
+    return w;
+}
+
+
 __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
     const GpuExpertDesc* __restrict__ exps, // [128]
     const int32_t* __restrict__ topk_ids,   // [B, top_k]
@@ -2932,6 +2960,9 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
     __shared__ half_t s_e4m3[256];           //   512 B
     __shared__ uint32_t s_sf4_pair[256];     // 1,024 B
     __shared__ float s_sf4_sc[256];          // 1,024 B
+    __shared__ uint32_t s_sk3[64];           //   256 B: S3_K pair decode table
+    build_sk3_pair_lut(s_sk3);
+    __syncthreads();
     const bool use_sx = (D <= 2304 && (D & 7) == 0);
     if (use_sx) {
         const int d8 = D >> 3;
@@ -3041,7 +3072,7 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
             const uint8_t* blk = wr + static_cast<size_t>(s) * 102;
             const float eff = decode_sk_sub_eff_i8(blk, CODE_S3_K, sub);
             const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (s << 8) + j0);
-            const uint4 wv = decode_sk_8_unscaled_f16(blk + 6, CODE_S3_K, j0);
+            const uint4 wv = decode_sk3_8_lut(s_sk3, blk + 6, j0);
             float d = fdot2_f32(wv.x, xv.x, 0.0f);
             d = fdot2_f32(wv.y, xv.y, d);
             d = fdot2_f32(wv.z, xv.z, d);
@@ -3115,6 +3146,9 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
     __shared__ half_t s_e4m3[256];           //   512 B
     __shared__ uint32_t s_sf4_pair[256];     // 1,024 B
     __shared__ float s_sf4_sc[256];          // 1,024 B
+    __shared__ uint32_t s_sk3[64];           //   256 B: S3_K pair decode table
+    build_sk3_pair_lut(s_sk3);
+    __syncthreads();
     const bool use_sa = (inter <= 1024 && (inter & 7) == 0);
     if (use_sa) {
         const int i8 = inter >> 3;
@@ -3237,7 +3271,7 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
                 const uint8_t* blk = pr + static_cast<size_t>(sub_global >> 2) * 102;
                 const int g = sub_global & 3;
                 const float eff = decode_sk_sub_eff_i8(blk, CODE_S3_K, g);
-                const uint4 wv = decode_sk_8_unscaled_f16(blk + 6, CODE_S3_K, (g << 6) + l8 * 8);
+                const uint4 wv = decode_sk3_8_lut(s_sk3, blk + 6, (g << 6) + l8 * 8);
                 const uint4 xv = *reinterpret_cast<const uint4*>(asrc + (sg << 6) + l8 * 8);
                 float d = fdot2_f32(wv.x, xv.x, 0.0f);
                 d = fdot2_f32(wv.y, xv.y, d);

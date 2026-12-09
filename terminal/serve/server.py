@@ -335,7 +335,9 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             tool_choice_of, unmark_think_literals, thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
-from serve.hy4_flash_pictures import Hy4FlashPictures
+from serve import conv_router as conv_route_mod  # noqa: E402
+from serve.conv_router import resolve_batch_after  # noqa: E402
+from serve.hy4_flash_pictures import Hy4FlashPictures  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
@@ -372,6 +374,7 @@ from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
+from serve import prompt_kind  # noqa: E402
 from serve import images as images_api  # noqa: E402
 
 
@@ -442,6 +445,32 @@ def combined_embeddings_path(vision_dir: Path, nbytes: int) -> Path:
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often (#1619)
 
 
+def _lever_say(stats: dict, what, line: str, tag: str) -> bool:
+    """Print `line` only when the decision CHANGED: a line per request would be as noisy as the engine's log.
+
+    Returns True when it printed.  Module level, not a method: the levers are also exercised on a stub service.
+    """
+    if what == stats.get("last"):
+        return False
+    stats["last"] = what
+    print(f"[strata] {tag}: {line}", flush=True)
+    return True
+
+
+LEVER_MODES = ("off", "shadow", "on")   # a per-request lever is a no-op, a labeller, or in force
+TUNE_PROMPT_TAIL = 8192                 # chars of the prompt a per-request retune classifies (the tail is the ask)
+# Anthropic clients add /v1/messages to their base URL themselves. A base URL that already ends in /v1 (copied from an OpenAI-style
+# setup) makes them post /v1/v1/messages; these two paths mean the same as the real ones. Nothing else is aliased.
+# The endpoints that run the model.  Anything else (/props, /v1/tuning, a health check) must never be counted, or a
+# calibration attaching to a live box would think the box is busy when it is only being polled.
+MODEL_REQUEST_PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/completions", "/v1/responses")
+
+
+# The live tok/s is a rate over a window, not a mean since the first token: a mean reads ~1/elapsed at the first
+# token (the Monitor showed five-digit numbers) and then undershoots for the first second of every answer.
+# #481: a running request whose engine prints nothing (no T, PP or any other line) for this long has lost step with the
+# server (the engine's main thread waits, untimed, for its next command): the engine is ended and the request fails;
+# the next request starts it again.  The config's "engine_silence_s" sets it (0: wait forever, as before).
 # #4271: a streaming client that stops reading (a hung process, a network that dropped) leaves the thread that writes to
 # it blocked once the socket buffers are full - and that thread holds the engine's turn.  A write that makes no progress
 # for this long ends the request as a disconnect (the engine is stopped, the turn given back).  0: no limit, as before.
@@ -1459,6 +1488,61 @@ class StrataEngine:
         with self._exclusive_control():
             return self._vram(reserve_mib, timeout, device)
 
+    def tune(self, settings: dict, timeout: float = 60.0) -> dict:
+        """The runtime retune: `TUNE adapt_every=8 adapt_swaps=160` between requests changes settings of the RUNNING
+        engine -- no restart, no weight reload, no session reset (each of these settings is read out of the engine's
+        options at the moment it is used; see handle_tune in src/program/generate.cpp for the keys).  -> {"applied":
+        {key: value}, "refused": [...key=value...]}; raises ValueError when the engine refuses the whole line and
+        EngineDied when it is gone.  The caller holds the service's FIFO, as for vram()."""
+        if getattr(self, "inkling_engine", False):
+            # measured 2026-11-27: the Inkling-2-Mini engine answers "native ERR unknown command" to TUNE and the
+            # session ends, so a retune attempt kills a live model.  Refuse here instead of talking to it.
+            raise ValueError("the Inkling-2-Mini engine has no runtime retune: TUNE ends the session. Set the "
+                             "knob in the run config and start the engine again.")
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        parts = []
+        for k, v in settings.items():
+            key = str(k).strip().lstrip("-").replace("-", "_")
+            if isinstance(v, bool):
+                v = int(v)
+            parts.append(f"{key}={v}")
+        if not parts:
+            raise ValueError("tune() needs at least one setting")
+        self.proc.stdin.write("TUNE " + " ".join(parts) + "\n")
+        self.proc.stdin.flush()
+        deadline = time.time() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied("the engine did not answer the TUNE command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or "the engine refused the TUNE command")
+            if line.startswith("TUNED"):
+                head, _, tail = line[5:].strip().partition("refused:")
+                applied: dict = {}
+                for kv in head.split():
+                    k, _, v = kv.partition("=")
+                    if not k or not v:
+                        continue
+                    try:
+                        applied[k] = int(v) if v.lstrip("-").isdigit() else float(v)
+                    except ValueError:                      # e.g. a note glued to the value
+                        applied[k] = v
+                # keep each refusal WITH the reason the engine glued to it ("key=value(some reason)").
+                # Splitting on the parentheses (the old shape) threw that reason away and left the
+                # operator with a bare "key=value" and no idea what the engine objected to.
+                refused = []
+                for part in tail.split(") "):
+                    part = part.strip().rstrip(")")
+                    if "=" in part:
+                        refused.append(part + ")" if "(" in part else part)
+                return {"applied": applied, "refused": refused}
+
     def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
         expert cache until that much VRAM is free, or grows it back when more is free; None: back to the reserve it
@@ -1635,6 +1719,16 @@ class StrataEngine:
                 v = tune.get(k)
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
                     keys += f" {k}={float(v)!r}"
+            # the draft depth for THIS request: the engine takes it per request and clamps it to 2..--spec
+            # (a deeper window than the engine was started with is refused there, not here)
+            v = tune.get("spec")
+            if (isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer()
+                    and 2 <= int(v) <= 32):
+                keys += f" spec={int(v)}"
+            # prompt-lookup windows for THIS request: 0 off, 1 as the engine was started (--suffix-draft)
+            v = tune.get("lookup")
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer() and int(v) in (0, 1):
+                keys += f" lookup={int(v)}"
             # a layer split's prompt chunks (--prefill-pipe): 0 off, 1 evened out, > 1 the rig's b/a in tokens
             v = tune.get("prefill_pipe")
             if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 262144.0:
@@ -4676,6 +4770,37 @@ class Service:
         from serve.prometheus import Latencies
         self.latencies = Latencies()                     # GET /metrics in Prometheus text: the latency histograms
         self.last_request_at = None                      # when a request last started or finished
+        # Per-request retune by the kind of answer the prompt asks for (serve/prompt_kind.py).  OFF by default:
+        # the profile's values must come from a measurement on this box, never from a guess.
+        self.code_tune_mode = "off"
+        self.code_tune_profiles: dict = {}
+        self.code_tune_stats = {"labelled": {"code": 0, "prose": 0}, "applied": {"code": 0, "prose": 0},
+                                "shadowed": {"code": 0, "prose": 0}, "last": None}
+        # Thinking budget by prompt: a request that asks for a short direct answer does not pay for a thinking
+        # block (measured on this box: 313-405 reasoning characters before a one-line answer).  off | shadow | on.
+        self.thinking_policy = "off"
+        self.conv_route = "off"            # off | shadow | on - see serve/conv_router.py
+        self.conv_router = None            # set by set_conv_route()
+        self.conv_route_stats = {"switches": 0, "refused": 0, "last": ""}
+        # Draft-window policy (0 = off, the engine's --spec applies to every request).  Measured on engine 0.1.58,
+        # 2026-11-07, two interleaved pairs with the release instruments: --spec 4 is +3.6..+7.5 % decode on the
+        # 4-9 k chat/code lanes, while a 7.8 k retrieval needle is 9.9 % FASTER at 6.  So the window is downshifted
+        # per request unless the prompt is retrieval-shaped (long prompt that asks a question), never below 2 and
+        # never above the start-up --spec.  A caller's own strata_tune spec always wins.
+        self.spec_window_down = 0
+        self.spec_window_needle_min = 6000
+        self.spec_window_stats = {"downshifted": 0, "kept": 0, "last": None}
+        # Short-answer depth: when the ANSWER budget is short the draft chain does not need the full depth
+        # (spec 4 vs 6 at max_tokens 8: +11.3 % decode, -1.9 % wall, 20 prompts x 2 rounds).  Keyed on
+        # max_tokens, never on the prompt kind - at 128-token answers 6 is best.  0 = off.
+        self.short_spec = 0
+        self.short_spec_max_tokens = 16
+        self.short_spec_stats = {"applied": 0, "last": None}
+        self.thinking_stats = {"direct": 0, "reason": 0, "applied": 0, "shadowed": 0, "last": None}
+        # Request accounting for a calibration that attaches to a LIVE server: it has to prove the box is idle before
+        # a sweep and that nothing arrived during one.  `totals["requests"]` already existed for /v1/status and was
+        # never incremented; that is the counter now, so there is one number and not two.  `in_flight` is new.
+        self.in_flight = 0
         self.started_at = time.time()
         self.instance_id = uuid.uuid4().hex
         self.status_lock = threading.Lock()
@@ -5653,11 +5778,13 @@ class Service:
                 if req.get("reasoning_effort") in (None, "") and not req.get("reasoning") and \
                         "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
                     req["reasoning_effort"] = effort
+                    req["_effort_from_shared"] = True      # the server's default, not the client's choice
             elif not req.get("thinking") and not req.get("output_config"):
                 if effort == "none":
                     req["thinking"] = {"type": "disabled"}
                 else:
                     req["output_config"] = {"effort": effort}
+                req["_effort_from_shared"] = True
         return req
 
     def start_telemetry(self):
@@ -5715,6 +5842,268 @@ class Service:
             reading = self.status.get("busy") and self.status.get("first_token") is None
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
+    def count_request_in(self) -> None:
+        """One model request entered.  It does NOT touch totals["requests"]: the generation path already counts a
+        finished request there (openai_chunks), and a second incrementer made every request read as two.  What is new
+        is only the in-flight count - the number a live-box calibration asks for and the server never kept."""
+        with self.status_lock:
+            self.in_flight += 1
+            self.last_request_at = time.time()
+
+    def count_request_out(self) -> None:
+        with self.status_lock:
+            self.in_flight = max(0, self.in_flight - 1)
+            self.last_request_at = time.time()
+
+    def request_counts(self) -> dict:
+        """{"served": N, "busy": b, "idle_s": s}: what a live-box calibration proves idleness with.  `served` is the
+        same number /v1/status reports as activity.requests - one counter, two readers."""
+        with self.status_lock:
+            idle = round(time.time() - self.last_request_at, 1) if self.last_request_at else None
+            return {"served": self.totals.get("requests", 0), "busy": self.in_flight, "idle_s": idle}
+
+    @staticmethod
+    def _mode(mode: str) -> str:
+        """The three states a per-request lever can be in; anything else is off (a typo must not enable a lever)."""
+        return mode if mode in LEVER_MODES else "off"
+
+    def set_code_tune(self, mode: str, profiles: dict | None = None) -> None:
+        """Turn on the per-request retune.  `profiles` is {kind: {key: value}} with the engine's per-request keys
+        (`spec_min_p`, `pcie_frac`); a kind with no profile is left alone."""
+        self.code_tune_mode = self._mode(mode)
+        self.code_tune_profiles = {k: {kk: float(vv) for kk, vv in (v or {}).items()
+                                      if kk in ("spec_min_p", "pcie_frac", "spec", "lookup")}
+                                  for k, v in (profiles or {}).items() if k in ("code", "prose")}
+        if self.code_tune_mode != "off":
+            print(f"[strata] code-tune: {self.code_tune_mode}, profile {self.code_tune_profiles or '{} (labels only)'}",
+                  flush=True)
+
+    def code_tune_report(self) -> dict:
+        return {"mode": self.code_tune_mode, "profiles": self.code_tune_profiles,
+                **{k: v for k, v in self.code_tune_stats.items() if k != "last"}}
+
+    def _code_tune_say(self, what: str) -> None:
+        _lever_say(self.code_tune_stats, what, what, "code-tune")
+
+    def code_tune_sampling(self, ids, sampling: dict) -> dict:
+        """Retune THIS request for the kind of answer its prompt asks for.
+
+        The keys it sets are the engine's own per-request ones (`spec_min_p`, `pcie_frac`), so nothing global
+        changes: the next request gets its own value, and a caller's own `strata_tune` always wins.  `shadow`
+        labels and logs; `on` also applies.  Classify the prompt's own text - no model, no extra request.
+        """
+        if self.code_tune_mode == "off" or not ids:
+            return sampling
+        try:
+            text = self.tok.decode(list(ids)[-TUNE_PROMPT_TAIL:], errors="replace")
+            label = prompt_kind.classify(text)
+        except Exception:                       # noqa: BLE001 - a decode or classify failure must not fail a request
+            return sampling
+        self.code_tune_stats["labelled"][label.kind] += 1
+        have: dict = {}
+        raw = sampling.get("strata_tune")
+        if isinstance(raw, dict):
+            have = dict(raw)
+        want = {k: float(v) for k, v in (self.code_tune_profiles.get(label.kind) or {}).items() if k not in have}
+        if not want:
+            return sampling
+        setting = " ".join(f"{k}={v:g}" for k, v in want.items())
+        if self.code_tune_mode == "shadow":
+            self.code_tune_stats["shadowed"][label.kind] += 1
+            self._code_tune_say(f"{label} -> would set {setting} (shadow)")
+            return sampling
+        self.code_tune_stats["applied"][label.kind] += 1
+        self._code_tune_say(f"{label} -> {setting}")
+        return {**sampling, "strata_tune": {**have, **want}}
+
+    def set_spec_window(self, down, needle_min: int = 6000) -> None:
+        """Downshift the draft window per request (0 = off).  The engine caps at its own --spec."""
+        try:
+            self.spec_window_down = max(0, min(8, int(down or 0)))
+            self.spec_window_needle_min = max(0, int(needle_min or 6000))
+        except (TypeError, ValueError):
+            self.spec_window_down = 0
+        if self.spec_window_down >= 2:
+            print(f"[strata] spec window: {self.spec_window_down} unless the prompt is retrieval-shaped "
+                  f"(>= {self.spec_window_needle_min} tokens and a question)", flush=True)
+
+    def spec_window_report(self) -> dict:
+        return {"down": self.spec_window_down, "needle_min": self.spec_window_needle_min,
+                "downshifted": self.spec_window_stats["downshifted"], "kept": self.spec_window_stats["kept"]}
+
+    def spec_window_sampling(self, ids, sampling: dict) -> dict:
+        """This request's draft window: the downshifted depth, or the start-up one for a retrieval prompt.
+
+        Measured (engine 0.1.58, B70, 2026-11-07): spec 4 against the deployed 6 is +5.0 % fresh 4.2 k, +3.6 %
+        fresh 8.8 k, +7.5 % follow-up 4.5 k decode, and -9.9 % on a 7.8 k retrieval needle.  The engine takes a
+        per-request spec=N (2..--spec, down only) and clamps it, so a value above --spec cannot slip through.
+        """
+        if self.spec_window_down < 2 or not ids or not isinstance(sampling, dict):
+            return sampling
+        raw = sampling.get("strata_tune")
+        have = dict(raw) if isinstance(raw, dict) else {}
+        if "spec" in have:
+            return sampling                     # the client's own value always wins
+        try:
+            tail = self.tok.decode(list(ids)[-TUNE_PROMPT_TAIL:], errors="replace")
+        except Exception:                        # noqa: BLE001 - a decode failure must not fail the request
+            return sampling
+        if len(list(ids)) >= self.spec_window_needle_min and "?" in tail:
+            self.spec_window_stats["kept"] += 1
+            self.spec_window_stats["last"] = "retrieval: start-up depth kept"
+            return sampling
+        self.spec_window_stats["downshifted"] += 1
+        self.spec_window_stats["last"] = f"spec={self.spec_window_down}"
+        return {**sampling, "strata_tune": {**have, "spec": self.spec_window_down}}
+
+    def set_thinking_policy(self, mode: str) -> None:
+        self.thinking_policy = self._mode(mode)
+        if self.thinking_policy != "off":
+            print(f"[strata] thinking policy: {self.thinking_policy}", flush=True)
+
+    def thinking_report(self) -> dict:
+        return {"mode": self.thinking_policy,
+                **{k: v for k, v in self.thinking_stats.items() if k != "last"}}
+
+    @staticmethod
+    def client_asked_for_thinking(req, kwargs: dict) -> bool:
+        """True when the REQUEST names a thinking level or turns thinking off (a server-filled default does not
+        count: with_shared() writes reasoning_effort on every request when a shared level exists, which silently
+        disabled this policy before)."""
+        if kwargs.get("enable_thinking") is False:
+            return True
+        if not isinstance(req, dict):
+            return "reasoning_effort" in kwargs
+        if req.get("_effort_from_shared"):
+            return False
+        if req.get("reasoning_effort") not in (None, ""):
+            return True
+        if isinstance(req.get("reasoning"), dict) and req["reasoning"].get("effort"):
+            return True
+        ctk = req.get("chat_template_kwargs")
+        if isinstance(ctk, dict) and ("reasoning_effort" in ctk or "enable_thinking" in ctk):
+            return True
+        if req.get("output_config") or req.get("thinking"):
+            return True
+        return False
+
+    def apply_thinking_policy(self, messages, kwargs: dict, req=None) -> None:
+        """Turn thinking OFF for a request that asks for a short, direct answer - in place, before the prompt is
+        rendered, so the template and the parser agree (they read the same kwargs).
+
+        Never overrides a client: `enable_thinking: false` or any `reasoning_effort` is left exactly as sent, and a
+        code prompt keeps its thinking (a bug or a design question is where thinking earns its tokens).
+        """
+        if self.thinking_policy == "off":
+            return
+        if self.client_asked_for_thinking(req, kwargs):
+            return
+        try:
+            verdict = prompt_kind.wants_direct_answer(prompt_kind.messages_text(messages))
+        except Exception:                       # noqa: BLE001 - a classifier failure must not fail a request
+            return
+        self.thinking_stats[verdict.kind] += 1
+        if verdict.kind != "direct":
+            return
+        if self.thinking_policy == "shadow":
+            self.thinking_stats["shadowed"] += 1
+            _lever_say(self.thinking_stats, str(verdict), f"would turn thinking off ({verdict})", "thinking policy")
+            return
+        self.thinking_stats["applied"] += 1
+        _lever_say(self.thinking_stats, str(verdict), f"thinking off ({verdict})", "thinking policy")
+        kwargs.pop("reasoning_effort", None)
+        kwargs["enable_thinking"] = False
+
+    def set_conv_route(self, mode: str, cache_on: int = 6, batch_after: int = 4) -> None:
+        """Per-request cache decision: `off` never touches the engine, `shadow` only logs, `on` retunes it.
+
+        The engine's prompt_cache is the switch: with it the conversation cache reuses a repeated context (5.3 s ->
+        0.29 s) but costs ~8 % of a 512-token prefill; without it the prefill is 33 % faster and nothing is reused.
+        """
+        self.conv_route = self._mode(mode)
+        self.conv_router = (conv_route_mod.Router(cache_on=max(1, int(cache_on)), batch_after=max(1, int(batch_after)))
+                            if self.conv_route != "off" else None)
+        if self.conv_router is not None:
+            print(f"[strata] conv route: {self.conv_route} (prompt_cache {self.conv_router.cache_on}, "
+                  f"batch after {self.conv_router.batch_after} single-shot requests)", flush=True)
+
+    def conv_route_report(self) -> dict:
+        if self.conv_router is None:
+            return {"mode": self.conv_route}
+        return {"mode": self.conv_route, **self.conv_router.report(), **self.conv_route_stats}
+
+    def conv_route_decide(self, req) -> None:
+        """Classify this request and, in `on` mode, retune the engine BEFORE it runs.
+
+        A switch is only applied when nothing else is in flight: `in_flight` counts this request already (the handler
+        increments it before dispatch), so "no others" is <= 1.
+        """
+        if self.conv_router is None or not isinstance(req, dict):
+            return
+        stats_before = dict(self.conv_router.stats)          # what the router counts only counts if we act on it
+        decision = self.conv_router.decide(req.get("messages"), req.get("tools"))
+        if decision.changed and getattr(self.engine, "inkling_engine", False):
+            self.conv_router.revert()          # keep the router's own state honest: nothing was switched
+            self.conv_router.stats.update(stats_before)   # and undo the switch counters the decision bumped
+            if self.conv_route_stats["last"] != "unsupported":      # say it once, not once per request
+                self.conv_route_stats["last"] = "unsupported"
+                print("[strata] conv route: this engine has no prompt cache to switch, so the decision is "
+                      "classification only (no retune is sent)", flush=True)
+            return
+        if decision.changed and self.conv_route == "shadow":
+            if self.conv_route_stats["last"] != str(decision):
+                self.conv_route_stats["last"] = str(decision)
+                print(f"[strata] conv route: would switch to {decision}", flush=True)
+            return
+        if not decision.changed or self.conv_route != "on":
+            return
+        if max(0, self.in_flight - 1) > 0:
+            self.conv_router.revert()          # someone else is mid-request; try again on the next one
+            self.conv_route_stats["refused"] += 1
+            return
+        try:
+            reply = self.engine.tune({"prompt_cache": decision.wanted_cache})
+        except Exception as e:                 # noqa: BLE001 - a refused retune must not fail the request
+            self.conv_router.revert()
+            self.conv_route_stats["refused"] += 1
+            print(f"[strata] conv route: retune refused ({type(e).__name__}: {e})", flush=True)
+            return
+        if "prompt_cache" in (reply.get("applied") or {}):
+            self.conv_route_stats["switches"] += 1
+            print(f"[strata] conv route: {decision}", flush=True)
+        else:
+            self.conv_router.revert()
+            self.conv_route_stats["refused"] += 1
+
+    def set_short_spec(self, spec, max_tokens) -> None:
+        self.short_spec = spec if isinstance(spec, int) and not isinstance(spec, bool) and 2 <= spec <= 32 else 0
+        self.short_spec_max_tokens = (max_tokens if isinstance(max_tokens, int) and not isinstance(max_tokens, bool)
+                                      and max_tokens > 0 else 16)
+        if self.short_spec:
+            print(f"[strata] short-answer depth: spec {self.short_spec} when max_tokens <= "
+                  f"{self.short_spec_max_tokens}", flush=True)
+
+    def short_spec_report(self) -> dict:
+        return {"spec": self.short_spec, "max_tokens": self.short_spec_max_tokens,
+                "applied": self.short_spec_stats["applied"]}
+
+    def apply_short_spec(self, sampling, max_new):
+        """spec=N for a request whose ANSWER BUDGET is short.  The client's own strata_tune always wins."""
+        if not self.short_spec or not isinstance(sampling, dict) or not max_new or max_new <= 0:
+            return sampling
+        if max_new > self.short_spec_max_tokens:
+            return sampling
+        tune = sampling.get("strata_tune")
+        tune = dict(tune) if isinstance(tune, dict) else {}
+        if "spec" in tune:
+            return sampling
+        tune["spec"] = self.short_spec
+        self.short_spec_stats["applied"] += 1
+        _lever_say(self.short_spec_stats, max_new,
+                  f"spec {self.short_spec} (max_tokens {max_new})", "short-answer depth")
+        out = dict(sampling)
+        out["strata_tune"] = tune
+        return out
     @staticmethod
     def _bounded_pretty_json(obj, limit: int = 262144) -> tuple[str, bool]:
         parts: list[str] = []
@@ -6044,6 +6433,7 @@ class Service:
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
+        self.apply_thinking_policy(messages, kwargs, req)   # before the render: the template and the parser share kwargs
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
@@ -6420,6 +6810,8 @@ class Service:
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
+        sampling = self.code_tune_sampling(ids, sampling or {})
+        sampling = self.spec_window_sampling(ids, sampling or {})
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
@@ -6489,6 +6881,7 @@ class Service:
         if getattr(self.engine, "q4s_engine", False) is True and isinstance(sampling, dict) and int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0) < 2:
             sampling = {k: v for k, v in sampling.items() if k not in ("loop_passes", "loop_cd_omega", "loop_cd_thinking")}     # an engine without a loaded Loop (or older than 2eea8b18f1) answers ERR to these keys
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
+        sampling = self.apply_short_spec(sampling, max_new)
         # #6734: Inkling-2-Mini writes hidden thinking whatever the request asks for (even with its effort at "none"), so its budget
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)
         think_budget = thinking or self.inkling
@@ -8353,6 +8746,26 @@ def make_handler(svc: Service):
                         slots = [{"id": 0, "n_ctx": svc.reported_ctx(), "is_processing": busy,
                                   "n_prompt_tokens": in_use}]
                     self._json(200, slots if loaded else [])
+            elif path == "/v1/tuning":
+                if self._authorized_telemetry():
+                    tuner = getattr(svc, "tuner", None)
+                    report = tuner.report() if tuner else \
+                        {"mode": "off", "note": "the tuner is not running (start the server with "
+                                                "--auto-tune shadow|on)"}
+                    # the exact request accounting a calibration needs to prove this box is idle (the tuner's own
+                    # `seen` only counts what its sampling admitted, which is a weaker statement)
+                    report["requests"] = svc.request_counts()
+                    report["code_tune"] = svc.code_tune_report()
+                    report["spec_window"] = svc.spec_window_report()
+                    report["thinking"] = svc.thinking_report()
+                    report["conv_route"] = svc.conv_route_report()
+                    report["short_answer"] = svc.short_spec_report()
+                    report["runtime_retune"] = not getattr(getattr(svc, "engine", None), "inkling_engine", False)
+                    if not report["runtime_retune"]:
+                        report["runtime_retune_note"] = ("this engine has no runtime retune; its settings are "
+                                                         "run-config values that apply at start")
+                    self._json(200, report)
+                    return
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
@@ -8360,10 +8773,16 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):
+            counted = self.path.split("?")[0].rstrip("/") in MODEL_REQUEST_PATHS
+            if counted:
+                svc.count_request_in()
             try:
                 self._post()
             except BadBody as e:                              # #893: a malformed or oversized chunked body
                 self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            finally:
+                if counted:
+                    svc.count_request_out()
 
         def _post(self):
             if not self._authorized():
@@ -8460,6 +8879,25 @@ def make_handler(svc: Service):
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
                     return
+                if path == "/v1/tune":                       # the runtime retune, for an operator or a tuner
+                    if not self._authorized_telemetry():
+                        return
+                    try:
+                        # the body was parsed into `req` for this family of paths, above: do not read it twice
+                        body = req if isinstance(req, dict) else {}
+                        settings = body.get("settings")
+                        if not isinstance(settings, dict) or not settings:
+                            self._json(400, {"error": {"message": "expected {\"settings\": {flag: value, ...}}"}})
+                            return
+                        if not (getattr(svc, "status", {}) or {}).get("busy"):
+                            reply = svc.engine.tune(settings)
+                            self._json(200, {"engine": "ok", **reply})
+                        else:
+                            self._json(409, {"error": {"message": "a request is in flight; TUNE applies between "
+                                                                  "requests"}})
+                    except Exception as e:                   # noqa: BLE001 - a refused TUNE is not a server error
+                        self._json(400, {"error": {"message": f"{type(e).__name__}: {e}"}})
+                    return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
                         return
@@ -8485,6 +8923,10 @@ def make_handler(svc: Service):
                                                                  code="model_not_found")
                                        if path == "/v1/responses" else {"error": model_err})
                             return
+                    # a stub service (a test's SimpleNamespace, an alternate Engine host) carries no router
+                    _decide = getattr(svc, "conv_route_decide", None)
+                    if _decide is not None:
+                        _decide(req)                    # may retune prompt_cache for this traffic shape
                 if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
@@ -9489,6 +9931,30 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
     return httpd
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# #1819: llama.cpp clients call the repetition penalty and its window repeat_penalty / repeat_last_n; they are the
+# same settings as repetition_penalty / penalty_last_n (the /props answer already reports them under those names)
+
+
+
+
+
+
+
+
 def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, env: dict, lazy: bool, tok, *, offline: bool = False,
                              batch_telemetry=None):
     """Start the run config's engine. A config written for the all-cards split engine (strata_control/split_engine.py) carries the
@@ -9934,6 +10400,39 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--no-fit-max-tokens", action="store_true",
                     help="answer 400 when prompt + max_tokens does not fit the context, like llama.cpp "
                          "(also \"fit_max_tokens\": false in the config). A prompt that alone does not fit is always 400")
+    ap.add_argument("--auto-tune", choices=["off", "shadow", "on"], default=os.environ.get("STRATA_AUTO_TUNE", "shadow"),
+                    help="hot-tune this install from the requests it serves: off (nothing), shadow (classify and "
+                         "record what it would do; change nothing - the default), on (explore and apply between "
+                         "requests through TUNE).  Settings set on the command line are never touched.  See "
+                         "serve/autotune.py and /v1/tuning.")
+    ap.add_argument("--auto-tune-budget", type=float, default=240.0,
+                    help="with --auto-tune on: how many requests this session may carry an experimental value "
+                         "(default 240; each arm request sits between two baseline requests)")
+    ap.add_argument("--spec-window", type=int, default=None,
+                    help="downshift the draft window to N for ordinary requests (0 = off; the engine's --spec "
+                         "stands). Measured on 0.1.58: spec 4 is +3.6..+7.5 %% decode on 4-9 k chat/code lanes "
+                         "and -9.9 %% on a 7.8 k retrieval needle, which keeps the start-up depth.")
+    ap.add_argument("--spec-window-needle-min", type=int, default=6000,
+                    help="a prompt at or above this many tokens that asks a question is treated as retrieval "
+                         "and keeps the start-up --spec (default 6000)")
+    ap.add_argument("--conv-route", choices=["off", "shadow", "on"], default=None,
+                    help="switch the engine's prompt/conversation cache per traffic shape: single-shot batches off "
+                         "(prefill +33 %%), chat/agent on (a repeated context reuses, 5.3 s -> 0.3 s). 'shadow' only "
+                         "logs what it would do (serve/conv_router.py)")
+    ap.add_argument("--conv-route-batch-after", type=int, default=None,
+                    help="consecutive single-shot requests before the cache is switched off (default: the config's "
+                         "conv_route_batch_after, else 4)")
+    ap.add_argument("--thinking-policy", choices=["off", "shadow", "on"], default=None,
+                    help="do not pay for a thinking block on a request that asks for a short direct answer "
+                         "(extraction, formatting, translation, a one-word reply; serve/prompt_kind.py "
+                         "wants_direct_answer).  off (default) | shadow (log what it would do) | on.  A client's own "
+                         "reasoning_effort/enable_thinking is never overridden, and a code prompt keeps its thinking.")
+    ap.add_argument("--code-tune", choices=["off", "shadow", "on"], default=None,
+                    help="retune every request for the kind of answer its prompt asks for (serve/prompt_kind.py): "
+                         "off (default), shadow (label each request and log what it would set; change nothing), "
+                         "on (apply the run config's code_tune profile through the engine's per-request keys). "
+                         "The values come from \"code_tune\": {\"mode\": ..., \"code\": {\"spec_min_p\": ...}, "
+                         "\"prose\": {...}} in the config - never from a default.")
     ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
@@ -10252,6 +10751,59 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     svc.launch_attestation = launch_attestation
+    svc.tuner = None
+    try:
+        if a.auto_tune != "off" and a.engine == "strata":
+            from serve.autotune import AutoTuner
+            _flag_to_setting = {"--pcie-frac": "pcie_frac", "--spec-min-p": "spec_min_p",
+                                "--adapt-every": "adapt_every", "--adapt-swaps": "adapt_swaps",
+                                "--adapt-decay": "adapt_decay", "--adapt-min-gain": "adapt_min_gain",
+                                "--prompt-cache": "prompt_cache", "--short-read": "short_read"}
+            _args = list(cfg.get("args") or [])
+            _pinned = {_flag_to_setting[f] for f in _flag_to_setting if f in _args}
+            svc.tuner = AutoTuner(cfg=cfg, engine=engine, service=svc, model=default_model_name(cfg),
+                                  mode=a.auto_tune, pinned=_pinned, say=print)
+            svc.tuner.explore_cap = int(a.auto_tune_budget)
+            svc.tuner.start()
+    except Exception as _e:                       # a tuner that cannot start must never stop the server
+        print(f"[strata] auto-tune unavailable: {type(_e).__name__}: {_e}", flush=True)
+        svc.tuner = None
+    _ct = cfg.get("code_tune")
+    _ct = dict(_ct) if isinstance(_ct, dict) else {}
+    svc.set_code_tune(a.code_tune or _ct.get("mode") or "off",
+                      {k: v for k, v in _ct.items() if k in ("code", "prose") and isinstance(v, dict)})
+    _sa = cfg.get("short_answer")
+    if isinstance(_sa, dict):
+        try:
+            svc.set_short_spec(_sa.get("spec", 0), _sa.get("max_tokens", 16))
+        except (TypeError, ValueError):
+            print("[strata] short_answer in the config is malformed - ignored", flush=True)
+    _tp = cfg.get("thinking_policy")
+    svc.set_thinking_policy(a.thinking_policy or (_tp if isinstance(_tp, str) else "") or "off")
+    _sw = cfg.get("spec_window")
+    try:
+        svc.set_spec_window(a.spec_window if a.spec_window is not None else _sw,
+                            a.spec_window_needle_min or cfg.get("spec_window_needle_min") or 6000)
+    except (TypeError, ValueError):
+        print("[strata] spec_window in the config is malformed - ignored", flush=True)
+    # the cache the router switches is the one the engine was started with: read it back from the engine args
+    _args = (cfg.get("args") or [])
+    _pc = 6
+    if "--prompt-cache" in _args:
+        try:
+            _pc = int(_args[_args.index("--prompt-cache") + 1])
+        except (IndexError, ValueError):
+            _pc = 6
+    _cr = cfg.get("conv_route")
+    svc.set_conv_route(a.conv_route or (_cr if isinstance(_cr, str) else "") or "off",
+                       cache_on=_pc, batch_after=resolve_batch_after(a.conv_route_batch_after, cfg))
+    if (cfg.get("arch") or "") == "deepseek41" and vision is None and a.engine == "strata":
+        # DeepSeek-V4.1 reads pictures with the engine's own tower (--vision on, the default): no separate reader process.
+        # `--vision off` in the config's args, or a pack without a tower, leaves svc.vision None: pictures are refused with the 400 as before.
+        _dsp = DsPictures.from_config(cfg, tmp_dir=Path(cfg["log"]).parent / "ds-pictures" if cfg.get("log") else None)
+        if _dsp is not None:
+            svc.vision = _dsp
+            print("[strata] pictures: on (DeepSeek-V4.1 reads them with the engine's own vision tower; --vision off turns them off)", flush=True)
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
     svc.offline = a.offline
