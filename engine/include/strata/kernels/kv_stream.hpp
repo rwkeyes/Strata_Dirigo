@@ -20,6 +20,8 @@
 // table `block -> block % n_slots` and no resolve: the ring is refilled from the host copy on a resume.
 #pragma once
 
+#include "strata/kernels/window_limits.hpp"   // kWindowMaxT: used unqualified below
+
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 

@@ -85,7 +85,15 @@ case "$BACKEND" in
     export LD_LIBRARY_PATH
     command -v icpx >/dev/null || { echo "dirigo-build: no icpx on PATH" >&2; exit 2; }
     # v0.2.17+ keeps the SYCL project in engine/sycl and vendors ggml; older trees have ./sycl + ggml-src.
-    SDIR="$SRC/engine/sycl"; [ -d "$SDIR" ] || SDIR="$SRC/sycl"
+    # Configure the TOP-LEVEL engine project when it knows STRATA_ENABLE_SYCL: it is what defines
+    # STRATA_VERIFY_MAX_T (window_limits.hpp) and other shared compile definitions. Configuring
+    # engine/sycl on its own silently omits them and the build dies on `kWindowMaxT` being undeclared.
+    SYCL_OPT=""
+    if grep -q "STRATA_ENABLE_SYCL" "$SRC/engine/CMakeLists.txt" 2>/dev/null; then
+      SDIR="$SRC/engine"; SYCL_OPT="-DSTRATA_ENABLE_SYCL=ON"
+    else
+      SDIR="$SRC/engine/sycl"; [ -d "$SDIR" ] || SDIR="$SRC/sycl"
+    fi
     [ -d "$SDIR" ] || { echo "dirigo-build: no SYCL project under $SRC" >&2; exit 2; }
     if [ -d "$SRC/engine/third_party/strata-ggml" ] || [ -d "$SRC/third_party/strata-ggml" ]; then
       GGML=""                                   # vendored: nothing to point at
@@ -101,7 +109,7 @@ case "$BACKEND" in
     echo "=== AOT target: $AOT (one image per arch; a SPIR-V fallback is the only way to cover more)"
     configure_and_build "$SDIR" \
       -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
-      -DSTRATA_SYCL_AOT="$AOT" \
+      -DSTRATA_SYCL_AOT="$AOT" $SYCL_OPT \
       ${GGML:+-DSTRATA_GGML_DIR="$GGML"} \
       -DCMAKE_CXX_FLAGS="-I$MKLROOT/include"
     ;;
