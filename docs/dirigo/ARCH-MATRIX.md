@@ -47,6 +47,12 @@ engine's own lane probe chose the CPU lane (46.1 vs 93.3 ms/token on the 4070, 3
 3060) rather than copying them in. Prefill is identical across the two architectures (337 vs 338),
 which is what you expect when the lane, not the GPU, is the limit.
 
+**Precision caveat, stated by the engine itself**: in that lane it prints *"computed on the CPU where
+they are (the answer can differ from an all-resident run in rounding)"*. So a spilled run on a 12 GB
+card is **not** bit-comparable to an all-resident run on a 24 GB card — the difference is the hybrid
+lane, not the build. Any bit-identity gate must compare like with like: same lane, same placement, or
+force it with `STRATA_INK_EXACT=1`. Do not read the z820b numbers as evidence about the kernel.
+
 **Portability finding — a fat CUDA binary is not portable by itself.** On z820b the binary died with
 `undefined symbol: cudaGetDriverEntryPointByVersion, version libcudart.so.12`: z820b has CUDA 13.1
 (`libcudart.so.13`) plus an **older `libcudart.so.12` in `/usr/lib`** that the loader preferred over
