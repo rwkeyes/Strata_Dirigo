@@ -120,12 +120,17 @@ rc=$?
 
 echo "=== result (rc=$rc)"
 B="$BUILD/src/inkling2/$TARGET"; [ -x "$B" ] || B="$BUILD/$TARGET"
+# The SYCL target lands under the subdirectory of a top-level build, so search before giving up.
+[ -x "$B" ] || B=$(find "$BUILD" -maxdepth 3 -type f -name "$TARGET" -executable 2>/dev/null | head -1)
 if [ -x "$B" ]; then
   echo "binary: $B ($(stat -c%s "$B") bytes)"
   echo "sha256: $(sha256sum "$B" | cut -d' ' -f1)"
   # The version and the embedded device images are the only proof the right thing was built.
   # A HIP binary needs the SDK libs on the path just to print its own version.
-  RUN="env"; [ "$BACKEND" = hip ] && RUN="env LD_LIBRARY_PATH=$HOME/strata-venv/lib/python3.11/site-packages/_rocm_sdk_devel/lib:${LD_LIBRARY_PATH:-}"
+  RUN="env"
+  [ "$BACKEND" = hip ] && RUN="env LD_LIBRARY_PATH=$HOME/strata-venv/lib/python3.11/site-packages/_rocm_sdk_devel/lib:${LD_LIBRARY_PATH:-}"
+  # a SYCL binary needs oneAPI's libraries (libmkl_sycl_blas) to print its own version
+  [ "$BACKEND" = sycl ] && RUN="env LD_LIBRARY_PATH=$ONEAPI_ROOT/compiler/latest/lib:$MKLROOT/lib:$ONEAPI_ROOT/tbb/latest/lib:$ONEAPI_ROOT/umf/latest/lib:${LD_LIBRARY_PATH:-}"
   $RUN "$B" --version 2>&1 | head -1 || echo "--version did not run"
   # Real device images, not loose strings: HIP offload bundles are named per arch in the ELF.
   printf "device images: "; case "$BACKEND" in

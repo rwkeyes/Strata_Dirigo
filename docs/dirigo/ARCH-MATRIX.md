@@ -46,7 +46,15 @@ would configure and compile at all:
 - `kv_stream.hpp` uses `kWindowMaxT` with **no include** of `window_limits.hpp`, compiling only
   where the including TU happened to pull it first. Fixed with an include and a guard.
 
-Status: compiles all objects (0 errors), AOT device link in progress.
+**Built and verified** (tree on the 13 TB HDD, `memguard 40G`, `--aot bmg-g31`):
+
+| check | result |
+|---|---|
+| build | **rc=0**, 95 objects, 0 errors; 127,360,168 B at `build-dirigo-sycl/sycl/strata` |
+| version | `strata 0.1.77` (the generic engine reports the project version; inkling reports its own 0.1.74) |
+| links | `--help` rc=0 with oneAPI libs on the path |
+| device image | `spir64_gen` (AOT for bmg-g31) |
+| **oneMKL narrowing (C13)** | `DT_NEEDED` lists **only `libmkl_sycl_blas.so.6`** — the carry's narrowed link is in effect on 0.2.29, not upstream's eight domains |
 
 ## What this means for "on only where it does not degrade"
 
