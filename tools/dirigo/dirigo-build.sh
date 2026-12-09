@@ -93,6 +93,11 @@ case "$BACKEND" in
       GGML="${GGML:-$SRC/ggml-src}"
       [ -d "$GGML" ] || { echo "dirigo-build: no llama.cpp source at $GGML (pass --ggml)" >&2; exit 2; }
     fi
+    # inkling2 has no SYCL backend - the SYCL project builds `strata` only. Say so instead of failing later.
+    if ! cmake --build "$BUILD" --target help 2>/dev/null | grep -qE "(^|/)$TARGET\.o$|(^| )$TARGET$"; then
+      echo "dirigo-build: NOTE $TARGET is not a SYCL target (inkling2 ships hip/cuda/metal only); building 'strata'"
+      TARGET=strata
+    fi
     echo "=== AOT target: $AOT (one image per arch; a SPIR-V fallback is the only way to cover more)"
     configure_and_build "$SDIR" \
       -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
@@ -110,9 +115,16 @@ B="$BUILD/src/inkling2/$TARGET"; [ -x "$B" ] || B="$BUILD/$TARGET"
 if [ -x "$B" ]; then
   echo "binary: $B ($(stat -c%s "$B") bytes)"
   echo "sha256: $(sha256sum "$B" | cut -d' ' -f1)"
-  # The version and the embedded device archs are the only proof the right thing was built.
-  "$B" --version 2>&1 | head -1 || echo "--version did not run (check LD_LIBRARY_PATH)"
-  printf "device archs in the binary: "; strings "$B" | grep -oE "gfx1[0-9]{3}|sm_[0-9]{2,3}|bmg-[a-z0-9]+" | sort -u | tr '\n' ' '; echo
+  # The version and the embedded device images are the only proof the right thing was built.
+  # A HIP binary needs the SDK libs on the path just to print its own version.
+  RUN="env"; [ "$BACKEND" = hip ] && RUN="env LD_LIBRARY_PATH=$HOME/strata-venv/lib/python3.11/site-packages/_rocm_sdk_devel/lib:${LD_LIBRARY_PATH:-}"
+  $RUN "$B" --version 2>&1 | head -1 || echo "--version did not run"
+  # Real device images, not loose strings: HIP offload bundles are named per arch in the ELF.
+  printf "device images: "; case "$BACKEND" in
+    hip)  strings "$B" | grep -oE "hipv4-amdgcn-amd-amdhsa--gfx[0-9]+" | sed "s/.*--//" | sort -u | tr '\n' ' ' ;;
+    cuda) command -v cuobjdump >/dev/null && cuobjdump --list-elf "$B" 2>/dev/null | grep -oE "sm_[0-9]+" | sort -u | tr '\n' ' ' || echo "(cuobjdump unavailable)" ;;
+    sycl) strings "$B" | grep -oE "spir64_gen|spir64_x86_64|spir64" | sort -u | tr '\n' ' ' ;;
+  esac; echo
   printf "RUNPATH: "; readelf -d "$B" 2>/dev/null | grep -E "RUNPATH|RPATH" | sed 's/.*Library runpath: //' || echo none
 else
   echo "NO BINARY at $B" >&2
