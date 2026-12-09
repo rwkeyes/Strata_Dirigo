@@ -1,0 +1,40 @@
+# Carry manifest — every change, how it is gated, what it is worth
+
+Status legend: **KEPT** = in `port/0.2.29`; **NEW** = added 2026-12-09; **MISSING** = live on a box
+but absent from the branch; **BLOCKED** = measured but not carried.
+
+| ID | change | files | kind | gating | arch scope | evidence | status |
+|---|---|---|---|---|---|---|---|
+| C1 | prompt classifier (`short_answer` / thinking decisions) | `terminal/serve/prompt_kind.py`, `test_prompt_kind.py` | serve | config `--thinking-policy`, `--short-answer` | all | classifier tests | KEPT |
+| C2 | thinking policy: skip thinking on direct-answer prompts | `terminal/serve/server.py` | serve | `--thinking-policy` (opt-in) | all | prior notes: 0/6 → 5/6 answers at a 24-token budget, 0.72 → 0.50 s wall | KEPT |
+| C3 | short-answer policy (spec depth by prompt shape) | `terminal/serve/server.py`, `test_short_spec.py` | serve | `--short-answer` | all | **prior notes: −5.8 % on the 32-token code lane** → keep the code, default OFF | KEPT |
+| C4 | per-request draft depth + lookup off | `engine/src/program/generate.cpp`, `engine/sycl/src/program/generate.cpp`, server | engine + serve | request fields `spec=`, `lookup=` | all (both C++ trees) | engine-level; needs per-arch re-measure | KEPT |
+| C5 | conversation-cache routing | `terminal/serve/conv_router.py`, `test_conv_router.py`, server | serve + engine TUNE | `--conv-route on` | all | needs the engine's TUNE channel | KEPT |
+| C6 | autotune (shadow tuner) | `terminal/serve/autotune.py` (731), `test_autotune.py` | serve | config `code_tune` = dict | all | shadow mode only; never promotes silently | KEPT |
+| C7 | code-lane tuning | `terminal/serve/server.py`, `test_code_tune.py` | serve | config `code_tune` (dict, not string) | all | — | KEPT |
+| C8 | PLE parity kernels | `engine/src/kernels/ple_parity.cpp`, `engine/sycl/src/kernels/ple_parity.cpp` | engine | compile-time | HIP + SYCL | parity fixtures in ctest | KEPT |
+| C9 | SYCL prompt-attention parity | `engine/sycl/src/kernels/qsa_prompt_attn_parity.cpp` | engine | compile-time | SYCL only | ctest | KEPT |
+| C10 | fork dev targets (`strata-device/load/concurrent/overlap`) + guarded re-add | `engine/CMakeLists.txt` | build | compile-time | HIP + CUDA (SYCL gets them unguarded) | the server's AMD auto-choice shells out to `strata-device --list-devices` | KEPT |
+| C11 | HIP `alignas` fix for two expert-decode staging arrays | `engine/src/kernels/cuda/iq_kernels.cu` | build fix | compile-time | HIP (`__HIPCC__`) | without it HIP clang rejects the TU; CUDA path unchanged | KEPT |
+| C12 | SK3 expert-GEMV LUT (64-entry LDS table) | `engine/src/inkling2/hip/ink_hip_codecs.hip.h` | engine | compile-time | HIP, gfx11 (measured gfx1100) | **bit-identical** (md5 `df20cf84…`), w13 48.0→43.1 µs, w2 27.8→23.9 µs, deployed +3.2 % decode (142.0→146.6 tok/s) | NEW |
+| C13 | SYCL oneMKL narrowing (BLAS domain only) | `engine/sycl/CMakeLists.txt` | build | compile-time | SYCL, Linux | 278 MB → 58 MB of linked MKL domains; `DT_NEEDED` is the gate | KEPT |
+| C14 | measurement + tooling (`calibrate`, `verify_shapes`, 6 scripts, 7 test modules) | `terminal/tools/*`, `scripts/*` | tool | n/a (dev only) | n/a | test modules run in the serve suite | KEPT |
+| C15 | direct `/dev/kfd` device probe (no fork, no 60 s timeout) | `terminal/serve/server.py` (local edit on regulus) | serve | none — always on | HIP | removes a subprocess from GPU auto-choice | **MISSING** — not in the branch; its test (`test_automatic_card_skips_what_the_engine_cannot_run`) still mocks the old probe and fails |
+| — | per-codec kernel split (slim `…_s3`) | — | engine | — | HIP gfx11 | standalone copy 33.5 vs 43.1 µs; ~+6 % end-to-end projected | **BLOCKED** — 11 launch sites, 3 without a visible layer index; applier survives as `apply_sk3_split.py` |
+
+## What is NOT in this manifest on purpose
+
+- Upstream's own v0.2.29 content is the base, not a carry.
+- The two upstream fixes adopted today into production (`f9f5e3599` vision-reader robustness,
+  `0bf690c8b` unrenderable-prefix tolerance) come from the tag, so they are in the base rather than
+  the carry — but note `strata-inkling` **ignores `--vision-reader`** (its pictures are read as
+  before), and the `/dev/kfd` probe (C15) makes `strata-device` optional, so C10's role differs per box.
+
+## Open questions the measurements must answer
+
+1. Does C12 (LUT) help or hurt on any gfx11 arch other than gfx1100? It is pure ALU removal and
+   bit-identical, so no arch should degrade — the matrix must show it rather than assume it.
+2. Does C4's per-request `spec=` behave the same on CUDA/SYCL as HIP? Same source, different backend.
+3. Which serve levers (C1, C2, C3, C5, C7) are net-positive on each box, measured on that box's
+   model? Prior numbers are from vega-era builds and do not transfer automatically.
+4. Is C15 worth carrying (it changes GPU auto-choice semantics) and does its test need rewriting?
