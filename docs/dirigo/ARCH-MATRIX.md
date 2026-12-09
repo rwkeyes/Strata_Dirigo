@@ -27,12 +27,33 @@ server layer (including two upstream defect fixes) and a reproducible build.
 Cross-check, same method, earlier build of the same tree: 512 tok prefill 2060.3 vs 2075.7,
 decode 79.2 vs 79.0 — the same verdict from an independent run.
 
-## CUDA — sm_86 / sm_89 / sm_120 (z820a builds, z820b runs)
+## CUDA — sm_86 / sm_89 / sm_120 (built on z820a, executed on z820a and z820b)
 
-Fat binary `sm_86;89;120`, ISA floor `avx`. Status: build in progress at the last update; the
-multi-arch proof is *build once on z820a, run on z820a (sm_120) and z820b (sm_89, sm_86)* — the
-build box cannot host the older cards, so a run there is the only real evidence the bundled images
-work.
+One fat binary, built once on z820a (CUDA 12.8) with `--archs 86;89;120`, ISA floor `avx`:
+**49,326,936 B**, `strata-inkling 0.1.74`. `cuobjdump --list-elf` reports **sm_120 ×3, sm_89 ×1,
+sm_86 ×1** — the three architectures really are inside the one file.
+
+Executed (not just inspected), same model `Inkling-2-Mini-IQ4_NL.gguf`, `--bench --prompt-len 512
+--gen 128 --parallel 1 --vram-experts-gb 8 --ram-experts-gb 9`:
+
+| host | card | arch | prefill | decode |
+|---|---|---|---|---|
+| z820a | RTX 5060 Ti | sm_120 | (built here; earlier runs 2060 ppts / 79 tps with all experts resident) | |
+| z820b | RTX 4070 | **sm_89** | 336.8 tok/s | 34.0 tok/s |
+| z820b | RTX 3060 | **sm_86** | 338.3 tok/s | 32.6 tok/s |
+
+The low decode is the card, not the kernel: a 17.6 GB model on a 12 GB card spills experts, and the
+engine's own lane probe chose the CPU lane (46.1 vs 93.3 ms/token on the 4070, 36.2 vs 62.1 on the
+3060) rather than copying them in. Prefill is identical across the two architectures (337 vs 338),
+which is what you expect when the lane, not the GPU, is the limit.
+
+**Portability finding — a fat CUDA binary is not portable by itself.** On z820b the binary died with
+`undefined symbol: cudaGetDriverEntryPointByVersion, version libcudart.so.12`: z820b has CUDA 13.1
+(`libcudart.so.13`) plus an **older `libcudart.so.12` in `/usr/lib`** that the loader preferred over
+the 13.1 install. Fix: ship the build's own runtime next to the binary
+(`libcudart.so.12.8.57` copied as `libcudart.so.12`, `LD_LIBRARY_PATH` pointing at it) — the same
+pattern the packaged HIP engine uses with `RUNPATH=$ORIGIN`. A CUDA deployment across machines needs
+the runtime bundled or matched, exactly as the HIP one does.
 
 ## SYCL — bmg-g31 (vega, Arc Pro B70)
 
