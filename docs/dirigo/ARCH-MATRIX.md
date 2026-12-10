@@ -101,3 +101,19 @@ which narrows the linked oneMKL domains — a payload-size change with no kernel
 | SK3 LUT (C12) | on — bit-identical, +3.2 % decode vs the pre-LUT build | n/a — different expert decode implementation | n/a — no inkling | compile-time (HIP source) |
 | carry's serve levers (C1–C7) | present but mostly inert on inkling: no TUNE, no `req_spec` | same | same | runtime flags, default off |
 | build/system fixes (C10, C11, C13) | required | required | required | compile-time |
+
+## Reproducibility: the branch builds from a fresh clone
+
+`git clone --depth 1 -b port/0.2.29 https://github.com/rwkeyes/Strata.git` (242 MB), then
+`tools/dirigo/dirigo-build.sh --backend hip` with no other setup:
+
+| check | result |
+|---|---|
+| build | rc=0, 0 errors |
+| binary | **28,024,648 B** — the same size as the worktree build it was compared against |
+| version / images | `strata-inkling 0.1.74`, `gfx1100 gfx1101 gfx1102 gfx1103 gfx1150`, `RUNPATH=$ORIGIN` |
+| sha256 | differs from the worktree build (`73019e05…` vs `beda74d2…`) — build paths are embedded in the binary, so the hash is expected to differ while the code is the same |
+| tests from the clone | `serve.test_server -k GpuChoice -k cannot_run`: 12 tests OK |
+
+That is the check that would have caught a carry depending on a file never committed. Nothing is
+missing: the LUT, both tools and all three documents are in the clone.
