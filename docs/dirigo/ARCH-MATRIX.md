@@ -117,3 +117,15 @@ which narrows the linked oneMKL domains — a payload-size change with no kernel
 
 That is the check that would have caught a carry depending on a file never committed. Nothing is
 missing: the LUT, both tools and all three documents are in the clone.
+
+## Suite result on the branch (post-carry, post-C15)
+
+`terminal/serve`, full discovery: **2,810 tests in 913 s — 27 skipped, 1 failure**.
+
+The failure is `test_telemetry_adl.OnlyTheMonitor.test_reader_choice` ("Expected `_AmdWin` to be
+called once, called 0 times"), and it is **upstream's**: the same module run against the pristine
+v0.2.29 tag fails the same way (19 tests, 1 failure). It is an ADL/Windows display-reader test on a
+Linux host, in the same class as `test_hip_ordinal` - a test that reads the machine it runs on.
+
+Everything else passes, including the 462-test `test_server` module that previously carried a
+host-dependent failure (fixed in the C15 commit) and the new direct-read and suffixed-arch tests.
