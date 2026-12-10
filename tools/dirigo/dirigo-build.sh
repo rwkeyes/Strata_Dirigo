@@ -38,11 +38,12 @@ VER=$(git -C "$SRC" describe --tags --always 2>/dev/null || echo unknown)
 
 echo "=== $BACKEND build: tree $SRC @ $VER -> $BUILD, target $TARGET, jobs $JOBS"
 
-configure_and_build() {   # $1 = -S dir, rest = extra cmake args
+configure() {   # $1 = -S dir, rest = extra cmake args
   local sdir="$1"; shift
-  cmake -G Ninja -S "$sdir" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release "$@" || return 1
-  cmake --build "$BUILD" --target "$TARGET" -j "$JOBS"
+  cmake -G Ninja -S "$sdir" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release "$@"
 }
+build() { cmake --build "$BUILD" --target "$TARGET" -j "$JOBS"; }
+configure_and_build() { local sdir="$1"; shift; configure "$sdir" "$@" || return 1; build; }
 
 case "$BACKEND" in
   hip)
@@ -101,17 +102,19 @@ case "$BACKEND" in
       GGML="${GGML:-$SRC/ggml-src}"
       [ -d "$GGML" ] || { echo "dirigo-build: no llama.cpp source at $GGML (pass --ggml)" >&2; exit 2; }
     fi
-    # inkling2 has no SYCL backend - the SYCL project builds `strata` only. Say so instead of failing later.
-    if ! cmake --build "$BUILD" --target help 2>/dev/null | grep -qE "(^|/)$TARGET\.o$|(^| )$TARGET$"; then
-      echo "dirigo-build: NOTE $TARGET is not a SYCL target (inkling2 ships hip/cuda/metal only); building 'strata'"
-      TARGET=strata
-    fi
     echo "=== AOT target: $AOT (one image per arch; a SPIR-V fallback is the only way to cover more)"
-    configure_and_build "$SDIR" \
+    # Configure FIRST: the target list only exists once build.ninja does, so checking it before this
+    # call always said "not a target" and silently built something else on a tree that had it.
+    configure "$SDIR" \
       -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
       -DSTRATA_SYCL_AOT="$AOT" $SYCL_OPT \
       ${GGML:+-DSTRATA_GGML_DIR="$GGML"} \
-      -DCMAKE_CXX_FLAGS="-I$MKLROOT/include"
+      -DCMAKE_CXX_FLAGS="-I$MKLROOT/include" || rc=1
+    if [ "${rc:-0}" = 0 ] && ! cmake --build "$BUILD" --target help 2>/dev/null | grep -qE "(^|/)$TARGET$"; then
+      echo "dirigo-build: NOTE $TARGET is not a SYCL target (inkling2 ships hip/cuda/metal only); building 'strata'"
+      TARGET=strata
+    fi
+    [ "${rc:-0}" = 0 ] && { build; }
     ;;
 
   *) echo "dirigo-build: unknown backend $BACKEND" >&2; exit 2 ;;
