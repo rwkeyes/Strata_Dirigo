@@ -65,19 +65,24 @@ the runtime bundled or matched, exactly as the HIP one does.
 
 **Not a target for our engine.** The SYCL project has no inkling targets; `strata-inkling` ships
 HIP, CUDA and metal backends only. The SYCL build therefore produces the *generic* `strata` engine,
-which is what the B70 deployment actually serves. Two upstream defects had to be fixed before it
-would configure and compile at all:
+which is what the B70 deployment actually serves. **One real defect, and it is tag-only.** `kv_stream.hpp` uses `kWindowMaxT` with **no include** of
+`window_limits.hpp`; it compiles only where the including TU happens to pull that header first. On
+v0.2.29 the SYCL TU compiling `qsa.dp.cpp` does not, so a clean SYCL build dies on an undeclared
+identifier. Fixed with one include line — and nothing else is needed: `window_limits.hpp` already
+defaults `STRATA_VERIFY_MAX_T` to 8, so the compile definition I first added to the SYCL project was
+redundant and has been reverted (an ineffective change is worse than no change).
 
-- `STRATA_VERIFY_MAX_T` was defined by the top-level project **after** `add_subdirectory(sycl)`, so
-  the SYCL subtree never inherited it → `kWindowMaxT` undeclared. Fixed inside the SYCL project.
-- `kv_stream.hpp` uses `kWindowMaxT` with **no include** of `window_limits.hpp`, compiling only
-  where the including TU happened to pull it first. Fixed with an include and a guard.
+**Not sent upstream.** `upstream/main` compiles this TU — the three files involved (`qsa.dp.cpp`,
+`kv_stream.hpp`, `qsa.hpp`) are byte-identical between v0.2.29 and main, so main's include chain
+reaches `window_limits.hpp` transitively and the breakage is confined to the tag. The workaround
+becomes a no-op on the next base move; opening a PR against a tree that already builds would just be
+noise, and the project's rule is a measured effect or a real defect on main.
 
 **Built and verified** (tree on the 13 TB HDD, `memguard 40G`, `--aot bmg-g31`):
 
 | check | result |
 |---|---|
-| build | **rc=0**, 95 objects, 0 errors; 127,360,168 B at `build-dirigo-sycl/sycl/strata` |
+| build | **rc=0**, 160 objects, 0 errors; 127,360,168 B at `build-dirigo-sycl/sycl/strata` (sha256 `84e9f918…`) |
 | version | `strata 0.1.77` (the generic engine reports the project version; inkling reports its own 0.1.74) |
 | links | `--help` rc=0 with oneAPI libs on the path |
 | device image | `spir64_gen` (AOT for bmg-g31) |
