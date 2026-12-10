@@ -98,7 +98,7 @@ which narrows the linked oneMKL domains — a payload-size change with no kernel
 
 | change | HIP gfx11 | CUDA | SYCL | gating |
 |---|---|---|---|---|
-| SK3 LUT (C12) | on — bit-identical, +3.2 % decode vs the pre-LUT build | n/a — different expert decode implementation | n/a — no inkling | compile-time (HIP source) |
+| SK3 LUT (C12) | on — bit-identical, +3.2 % decode vs the pre-LUT build | **n/a, checked**: the GGUF decode (`k_ink_moe_gu/dn_gguf_dp4a`) already maps 4 nibbles to int8 through a 16-entry constant table by byte permutes (`kInkIq4NlLut` l.572, `ink_iq4nl_lut4` l.651, called l.937-938/1365) and feeds dp4a. There is no per-weight bit-twiddle to remove, so the HIP LUT has no CUDA analogue | n/a — no inkling | compile-time (HIP) |
 | carry's serve levers (C1–C7) | present but mostly inert on inkling: no TUNE, no `req_spec` | same | same | runtime flags, default off |
 | build/system fixes (C10, C11, C13) | required | required | required | compile-time |
 
