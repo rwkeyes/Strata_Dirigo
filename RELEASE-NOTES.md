@@ -1,72 +1,68 @@
-# Strata_Dirigo v0.2.24 — product carry onto upstream v0.2.24 (engine 0.1.72)
+# Strata_Dirigo v0.2.29
 
-This is the fork's first release on the 0.2.24 line: upstream tag **`v0.2.24`** (317 commits over v0.2.23, engine
-**0.1.72**) with the Dirigo carry replayed on top. Source only — no engine binaries, no weights.
+Base: upstream **v0.2.29** (upstream's `project()` says 0.1.77; the inkling engine binary reports its own
+**0.1.74** — quote the binary). Source only: no engine binaries, no model weights.
 
-## What is in it
+Previous release was `dirigo-v0.2.24` on v0.2.24. Five upstream releases landed between the two; this
+release carries the fork's levers onto the new base and adds the two engine-side changes described below.
 
-* **Upstream v0.2.24** unchanged on the inference path: the engine diff against the tag is 8 files, +290/−25
-  (the TUNE dispatch, one clamp fix, test guards, CMake target guards, +12 lines CUDA-only).
-* **The carry** — 17 files in `terminal/`, +3 266/−42 — supplying the server behaviour upstream does not ship:
+## What is new since dirigo-v0.2.24
 
-| feature | control | default |
+| change | kind | measured effect |
 | --- | --- | --- |
-| Thinking policy (scratchpad suppressed for short direct answers, kept for anything that must compute) | `--thinking-policy` | on |
-| Short-answer speculation (draft 4 instead of 6 when the answer budget is ≤16 tokens) | automatic | on |
-| Conversation router (single-shot traffic → cache off, conversation → prefix reuse) | `--conv-route off\|shadow\|on` | shadow |
-| Per-request speculation window | `--spec-window` | off |
-| Code sampling profile | `--code-tune` | off |
-| Live tuning: `GET /v1/tuning`, `POST /v1/tune`, `POST /props` | HTTP | inert until used |
-| Engine `TUNE key=value …` dispatch between requests | server-side | on when a tune is set |
+| **SK3 expert-GEMV LUT** — 3-bit S3_K decode in `k_moe_direct_w13_situ` / `k_moe_direct_w2_par` goes through a 64-entry shared-memory table instead of ~6 integer ops per weight | engine, HIP, `.strata` models | **+10 % decode** in the serving lane (below); bit-identical output |
+| **GPU choice from `/dev/kfd`** — reads topology directly and judges a card against the component manifest's arches; no `strata-device` subprocess | serve | on a 7900 XTX + gfx1036 iGPU host the iGPU is now correctly marked unrunnable and the engine is handed only the 7900 XTX (previously: no choice at all, because a component ships no `strata-device`) |
+| upstream's vision-reader robustness + unrenderable-prefix tolerance | serve (from the tag) | adopted; a failing vision reader no longer stops the engine |
+| carry replayed onto v0.2.29 | 38 files, +5,327/−299 | four conflicts resolved keeping both sides (details in the commit) |
 
-## Measured (Arc Pro B70 32 GB, coder IQ1_M pack, `strata-turnaround-probe.py`, 12 requests, medians)
+## Measured
 
-512 tokens in / 128 out:
+**RX 7900 XTX (gfx1100), `Inkling-2-Mini-SQ-10-abliterated.strata`, both arms from the same tag.** Serving
+lane = server + `--draft auto`, 508-token prompt, 257 tokens generated, two separate model loads per arm:
 
-| arm | ctx | KV | MTP | TTFT | prefill | decode | wall/request |
-| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
-| **this fork, shipped profile** | 131 k | int8 | yes | 779 ms | 756 ms | **90.7 tok/s** | **2 167 ms** |
-| stock minimum | 32 k | fp16 | no | 589 ms | 567 ms | 61.5 | 2 629 ms |
-| stock + MTP | 131 k | fp16 | yes | 858 ms | 834 ms | 50.2 | 3 370 ms |
+| engine | rep 1 | rep 2 |
+| --- | ---: | ---: |
+| stock v0.2.29 | 108.7 tok/s | 105.4 tok/s |
+| **this fork** | **119.4 tok/s** | **116.1 tok/s** |
 
-8 000-token prompts: fork with `--prefill 4096` **4 658 ms prefill / 6 188 ms wall** against stock + MTP
-5 918 ms / 8 584 ms — **−21 % prefill, −28 % wall**, and **+81 % decode** against upstream's own 131 k attempt.
+Engine micro-benchmark (`--bench`, no speculation): **parity** — 80.0 vs 79.5 tok/s at 512 tokens,
+68.9 vs 68.5 at 10,240. The win is in the serving lane because that is where the per-token expert GEMV
+pair the LUT rewrote is actually driven; the synthetic bench is not that workload.
 
-Quality (143-case v3 battery): **127/143 (89 %)** with int8 KV, **128/143 (90 %)** with fp16 KV, 127/143 on the
-0.2.21 control. Thinking-on with the same 2 048-token budget: 118/143.
+**One binary per backend, architecture proven by execution:**
 
-## Verification on this build
+| backend | artifact | proof |
+| --- | --- | --- |
+| HIP | 28,024,648 B, `RUNPATH=$ORIGIN` | offload bundles `gfx1100 gfx1101 gfx1102 gfx1103 gfx1150` |
+| CUDA | 49,326,936 B | `cuobjdump`: `sm_120 ×3, sm_89, sm_86`; **run** on an RTX 4070 (`sm_89`: 336.8 prefill / 34.0 decode) and an RTX 3060 (`sm_86`: 338.3 / 32.6) from a binary built on a 5060 Ti |
+| SYCL | 127,360,168 B, `spir64_gen` | builds the generic `strata` engine; `DT_NEEDED` narrowed to `libmkl_sycl_blas` only |
 
-* SYCL AOT build for `bmg-g31`, engine reports `strata 0.1.72` (122 MB binary).
-* `ctest`: **83 % passed, 19 failed of 113** — all `native_expert_parity_new_*` (kernel-parity fixtures that
-  need quant pairs this box does not hold), identical to the 0.2.23 tree and to the v0.2.24 stock tree; no new
-  failure.
-* **Serve suite: 2 528 tests, OK, 27 skipped, 0 failed** (`python -m unittest discover -s terminal/serve`,
-  922 s on this box).
-* Carry unit tests (`test_conv_router`, `test_short_spec`, `test_thinking_policy`, `test_code_tune`,
-  `test_autotune`): **63 passed**, 0.4 s.
-* The 19 ctest failures are the documented pre-existing kernel-parity fixtures, not regressions from this
-  merge: the 0.2.23 fork tree on this box fails the same 19 (83 %, 268.5 s against 266.9 s).
+The CUDA numbers are low because a 17.6 GB model on a 12 GB card spills experts and the engine chose its
+CPU lane (46.1 vs 93.3 ms/token); they prove the architecture images execute, not the kernel's speed.
+
+## Verification
+
+- `terminal/serve` full suite: **2,810 tests, 27 skipped, 1 failure** — `test_telemetry_adl.test_reader_choice`,
+  an ADL/Windows display-reader test on Linux, which fails identically on the pristine v0.2.29 tag.
+- `test_server`: **462 tests OK** on both the branch and the deployed tree.
+- **Reproducible:** a fresh `git clone` of the branch builds to the same 28,024,648 B with no other setup
+  (the sha differs only because build paths are embedded).
+- The LUT was gated on md5 identity over both kernels' outputs before it was ever installed.
 
 ## What this is not
 
-* **Not faster than stock in the lean 32 k regime.** Stock's minimum is ~8 % faster per request than the 131 k
-  profile; the fork wins at 131 k (−36 % wall, +81 % decode vs upstream's 131 k attempt). Two profiles are the
-  right answer, not one tuned middle.
-* **No concurrency claim.** Every arm served one request at a time; with several clients the queueing dominates
-  and the advantage shrinks.
-* **No CUDA/HIP measurement for this release.** The same carry compiles there; it was not measured.
-* **No loop adapter.** It lives on branch `port/loop-adapter-0.2.24` and is CUDA/HIP-only by construction.
-* **No binaries, no weights, no DeepSeek support** (that is an out-of-tree CUDA extension, never this tree).
+- `strata-inkling` has **no SYCL backend**; an Arc-class box cannot serve an Inkling model from this tree.
+- The SK3 LUT is **HIP-only**; the CUDA GGUF decode already uses a constant table per byte permute plus
+  `dp4a`, so it has no CUDA analogue.
+- The TUNE-dependent levers (conversation router, speculation window, code profile, autotuner) are **inert
+  on Inkling** — that engine exposes no TUNE channel and no per-request `spec=`. They are live for the
+  Qwen/llama line.
+- A fat CUDA binary needs its runtime beside it (`libcudart.so.12`) or a target's older copy in `/usr/lib`
+  will win and the binary dies on `cudaGetDriverEntryPointByVersion`.
 
-## Build
+## Docs in the tree
 
-```sh
-source /opt/intel/oneapi/setvars.sh
-cmake -S engine/sycl -B build-sycl-aot -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DSTRATA_SYCL_AOT=bmg-g31
-cmake --build build-sycl-aot --target strata -j 8
-./build-sycl-aot/strata --version     # strata 0.1.72
-```
-
-Upstream's setup and hardware documentation is unchanged at `docs/UPSTREAM-README.md`.
+- `docs/dirigo/COMPARISON.md` — fork vs upstream, features and both speed lanes.
+- `docs/dirigo/ARCH-MATRIX.md` — per-backend build/verify evidence, including the failures that shaped it.
+- `docs/dirigo/CARRY-MANIFEST.md` — every carried change with its gating and what is live on which engine.
+- `docs/dirigo/PLAN.md` — how the port was run, and the risks.
