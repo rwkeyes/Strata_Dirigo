@@ -19,7 +19,7 @@ but absent from the branch; **BLOCKED** = measured but not carried.
 | C12 | SK3 expert-GEMV LUT (64-entry LDS table) | `engine/src/inkling2/hip/ink_hip_codecs.hip.h` | engine | compile-time | HIP, gfx11 (measured gfx1100) | **bit-identical** (md5 `df20cf84…`), w13 48.0→43.1 µs, w2 27.8→23.9 µs, deployed +3.2 % decode (142.0→146.6 tok/s) | NEW |
 | C13 | SYCL oneMKL narrowing (BLAS domain only) | `engine/sycl/CMakeLists.txt` | build | compile-time | SYCL, Linux | 278 MB → 58 MB of linked MKL domains; `DT_NEEDED` is the gate | KEPT |
 | C14 | measurement + tooling (`calibrate`, `verify_shapes`, 6 scripts, 7 test modules) | `terminal/tools/*`, `scripts/*` | tool | n/a (dev only) | n/a | test modules run in the serve suite | KEPT |
-| C15 | direct `/dev/kfd` device probe (no fork, no 60 s timeout) | `terminal/serve/server.py` (local edit on regulus) | serve | none — always on | HIP | removes a subprocess from GPU auto-choice | **MISSING** — not in the branch; its test (`test_automatic_card_skips_what_the_engine_cannot_run`) still mocks the old probe and fails |
+| C15 | GPU topology read from `/dev/kfd`, `cannot_run` from the component manifest's arches; probe kept as fallback | `terminal/serve/server.py`, `test_server.py` | serve | always on (Linux); probe fallback for Windows/no-amdgpu | HIP | measured on a 7900 XTX + gfx1036 host: iGPU `cannot_run` True, choice `[0]` where it was `None`; `serve.test_server` 461 tests OK on both trees | **KEPT** |
 | — | per-codec kernel split (slim `…_s3`) | — | engine | — | HIP gfx11 | standalone copy 33.5 vs 43.1 µs; ~+6 % end-to-end projected | **BLOCKED** — 11 launch sites, 3 without a visible layer index; applier survives as `apply_sk3_split.py` |
 
 ## What is NOT in this manifest on purpose
@@ -54,4 +54,7 @@ of anything on this model.
 2. Does C4's per-request `spec=` behave the same on CUDA/SYCL as HIP? Same source, different backend.
 3. Which serve levers (C1, C2, C3, C5, C7) are net-positive on each box, measured on that box's
    model? Prior numbers are from vega-era builds and do not transfer automatically.
-4. Is C15 worth carrying (it changes GPU auto-choice semantics) and does its test need rewriting?
+4. ~~Is C15 worth carrying?~~ **Answered: yes.** The deployed component ships no `strata-device`, so
+   upstream's path answered *nothing* on a real deployment; the direct read restores the choice, and
+   with `cannot_run` taken from the component's arches it is not a downgrade. The test now forces the
+   probe path it is about and a new test covers the direct read.
