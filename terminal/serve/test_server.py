@@ -2112,6 +2112,15 @@ class GpuChoice(unittest.TestCase):
         "architecture this Strata engine was compiled for (gfx1200,gfx1201); compile it\n"
         "device 1: AMD Radeon RX 9070 XT\n  arch gfx1201, 15.9 GiB, wave32\n")
 
+    def test_direct_kfd_read_tolerates_a_suffixed_engine_arch(self):
+        """A manifest arch with a target suffix must still match the plain arch the topology reports; a plain
+        string compare would mark a runnable card cannot_run and the server would refuse to start."""
+        from serve.server import _kfd_devices
+        with mock.patch("serve.server.hip_gpu_archs", return_value={0: "gfx1100"}), \
+                mock.patch("serve.server.gpu_vram_mib", return_value={0: 24576}):
+            devs = _kfd_devices(("gfx1100:sramecc+",))
+        self.assertEqual([(d["arch"], d["cannot_run"]) for d in devs], [("gfx1100", False)])
+
     def test_direct_kfd_read_judges_a_card_like_the_probe_does(self):
         """The /dev/kfd read (no subprocess) reaches the same verdict as the probe: a card the engine has no
         code for is not runnable, and when the engine's arches are unknown nothing is judged."""

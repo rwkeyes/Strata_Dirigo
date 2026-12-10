@@ -4464,7 +4464,7 @@ def _kfd_devices(engine_archs: tuple[str, ...] = ()) -> list[dict] | None:
         return None
     vrams = gpu_vram_mib(list(archs), hip=True)
     integrated = {i for i, a in archs.items() if a in HIP_IGPU_ARCHS}
-    karch = set(engine_archs)
+    karch = {a.split(":")[0].rstrip("*") for a in engine_archs}   # "gfx1100:sramecc+" is gfx1100
     out = []
     for i, arch in archs.items():
         mib = (vrams.get(i) if vrams else None)
@@ -4474,7 +4474,7 @@ def _kfd_devices(engine_archs: tuple[str, ...] = ()) -> list[dict] | None:
             "arch": arch,
             "vram_gb": (mib / 1024.0) if mib is not None else 0.0,
             "integrated": i in integrated,
-            "cannot_run": (arch not in karch) if karch else None,
+            "cannot_run": (arch.split(":")[0] not in karch) if karch else None,
         })
     return out or None
 
