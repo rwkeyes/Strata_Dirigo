@@ -4439,6 +4439,46 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
     return out
 
 
+def _engine_hip_archs(cfg: dict) -> tuple[str, ...]:
+    """The HIP arches THIS engine was built for, from the component manifest next to the exe. Empty when the
+    exe is the reference name (resolved elsewhere) or the manifest cannot be read - then the caller keeps the
+    behaviour of not judging a card."""
+    exe = cfg.get("exe")
+    if not isinstance(exe, str) or not exe or engine_component.is_reference(exe):
+        return ()
+    try:
+        import json as _json
+        d = _json.loads((Path(exe).parent / "engine-component.json").read_text(encoding="utf-8"))
+        return tuple(a for a in (d.get("archs") or []) if isinstance(a, str) and a.startswith("gfx"))
+    except (OSError, ValueError):
+        return ()
+
+
+def _kfd_devices(engine_archs: tuple[str, ...] = ()) -> list[dict] | None:
+    """The GPU nodes read straight from /dev/kfd: arch, integrated chip and total VRAM, in the same order as
+    `hip_gpu_archs`, without the subprocess fork and its 60 s timeout. `cannot_run` answers the probe's own
+    question - a card outside the engine's built arches cannot run it. None when the topology cannot be read,
+    so the caller falls back to the engine package's `strata-device`."""
+    archs = hip_gpu_archs()
+    if not archs:
+        return None
+    vrams = gpu_vram_mib(list(archs), hip=True)
+    integrated = {i for i, a in archs.items() if a in HIP_IGPU_ARCHS}
+    karch = set(engine_archs)
+    out = []
+    for i, arch in archs.items():
+        mib = (vrams.get(i) if vrams else None)
+        out.append({
+            "index": i,
+            "name": arch,
+            "arch": arch,
+            "vram_gb": (mib / 1024.0) if mib is not None else 0.0,
+            "integrated": i in integrated,
+            "cannot_run": (arch not in karch) if karch else None,
+        })
+    return out or None
+
+
 def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
     """HIP_VISIBLE_DEVICES for a start that names no card (see pick_hip_devices), asked of the engine package's own `strata-device`.
     None leaves everything as it was: a card the config or the environment names, no probe next to the engine, or a probe that fails.
@@ -4446,20 +4486,25 @@ def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
     if cfg.get("backend") != "hip" or gpu_list(cfg) or gpu_all_off(cfg) or str(cfg.get("hip_ordinal") if cfg.get("hip_ordinal") is not None else "").strip() \
             or env.get("HIP_VISIBLE_DEVICES") or env.get("ROCR_VISIBLE_DEVICES"):
         return None
-    exe = cfg.get("exe")
-    if not isinstance(exe, str) or not exe or engine_component.is_reference(exe):
-        return None
-    probe = Path(exe).with_name("strata-device.exe" if os.name == "nt" else "strata-device")
-    if not probe.is_file():
-        return None
-    try:
-        done = subprocess.run([str(probe), "--list-devices"], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=60, cwd=str(probe.parent), env=env,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if done.returncode != 0:
-        return None
-    devices = parse_hip_devices(done.stdout)
+    # Direct /dev/kfd read first: an engine package ships no `strata-device` (the deployed component holds
+    # only the engine and its libraries), so the probe path would answer nothing there. Fall back to the
+    # probe when the topology cannot be read directly - Windows, no amdgpu, no permission.
+    devices = _kfd_devices(_engine_hip_archs(cfg))
+    if devices is None:
+        exe = cfg.get("exe")
+        if not isinstance(exe, str) or not exe or engine_component.is_reference(exe):
+            return None
+        probe = Path(exe).with_name("strata-device.exe" if os.name == "nt" else "strata-device")
+        if not probe.is_file():
+            return None
+        try:
+            done = subprocess.run([str(probe), "--list-devices"], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=60, cwd=str(probe.parent), env=env,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if done.returncode != 0:
+            return None
+        devices = parse_hip_devices(done.stdout)
     visible, problem = pick_hip_devices(devices)
     if problem:
         raise SystemExit(problem)

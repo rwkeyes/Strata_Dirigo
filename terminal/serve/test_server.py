@@ -2112,6 +2112,19 @@ class GpuChoice(unittest.TestCase):
         "architecture this Strata engine was compiled for (gfx1200,gfx1201); compile it\n"
         "device 1: AMD Radeon RX 9070 XT\n  arch gfx1201, 15.9 GiB, wave32\n")
 
+    def test_direct_kfd_read_judges_a_card_like_the_probe_does(self):
+        """The /dev/kfd read (no subprocess) reaches the same verdict as the probe: a card the engine has no
+        code for is not runnable, and when the engine's arches are unknown nothing is judged."""
+        from serve.server import _kfd_devices, pick_hip_devices
+        with mock.patch("serve.server.hip_gpu_archs", return_value={0: "gfx1100", 1: "gfx1036"}), \
+                mock.patch("serve.server.gpu_vram_mib", return_value={0: 24576, 1: 4096}):
+            judged = _kfd_devices(("gfx1100",))
+            unjudged = _kfd_devices(())
+        self.assertEqual([(d["index"], d["arch"], d["integrated"], d["cannot_run"]) for d in judged],
+                         [(0, "gfx1100", False, False), (1, "gfx1036", True, True)])
+        self.assertEqual([d["cannot_run"] for d in unjudged], [None, None])
+        self.assertEqual(pick_hip_devices(judged)[0], [0])
+
     def test_automatic_card_skips_what_the_engine_cannot_run(self):
         """#3203: a mini PC's Radeon 760M is HIP's device 0 and has no code in the engine; Automatic must run on the card behind it."""
         from serve.server import hip_auto_devices, parse_hip_devices, pick_hip_devices
@@ -2146,19 +2159,19 @@ class GpuChoice(unittest.TestCase):
             probe.write_text("")
             cfg = {"backend": "hip", "exe": str(exe), "args": []}
             done = SimpleNamespace(returncode=0, stdout=self.DEVICES_MINI_PC)
-            with mock.patch("serve.server.subprocess.run", return_value=done) as run, contextlib.redirect_stdout(io.StringIO()) as out:
+            with mock.patch("serve.server._kfd_devices", return_value=None), mock.patch("serve.server.subprocess.run", return_value=done) as run, contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(hip_auto_devices(cfg, {}), [1])
                 self.assertEqual(run.call_args[0][0], [str(probe), "--list-devices"])
                 self.assertIn("automatic GPU choice: GPU 1", out.getvalue())
-            with mock.patch("serve.server.subprocess.run", return_value=done) as run:
+            with mock.patch("serve.server._kfd_devices", return_value=None), mock.patch("serve.server.subprocess.run", return_value=done) as run:
                 self.assertIsNone(hip_auto_devices({**cfg, "gpu": 0}, {}))
                 self.assertIsNone(hip_auto_devices({**cfg, "hip_ordinal": 2}, {}))
                 self.assertIsNone(hip_auto_devices(cfg, {"HIP_VISIBLE_DEVICES": "0"}))
                 self.assertIsNone(hip_auto_devices({**cfg, "backend": "cuda"}, {}))
                 run.assert_not_called()
-            with mock.patch("serve.server.subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="")):
+            with mock.patch("serve.server._kfd_devices", return_value=None), mock.patch("serve.server.subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="")):
                 self.assertIsNone(hip_auto_devices(cfg, {}))                         # a probe that fails changes nothing
-            with mock.patch("serve.server.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=(
+            with mock.patch("serve.server._kfd_devices", return_value=None), mock.patch("serve.server.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=(
                             "device 0: A\n  arch gfx1030, 16.0 GiB, wave32\n  cannot run: compiled for (gfx1200)\n"))):
                 with self.assertRaises(SystemExit) as stop:
                     hip_auto_devices(cfg, {})
