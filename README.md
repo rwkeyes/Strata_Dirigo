@@ -111,8 +111,36 @@ Parity. The two lanes disagree because only the serving lane drives the per-toke
 LUT rewrote; the synthetic bench spends its time elsewhere. Do not quote the micro-benchmark as the
 fork's speed and do not quote the serving number as a kernel-wide gain.
 
-Full detail, including the CUDA cross-architecture runs and the SYCL build: [`docs/dirigo/COMPARISON.md`](docs/dirigo/COMPARISON.md)
+Full detail, including the SYCL build and the failures that shaped it: [`docs/dirigo/COMPARISON.md`](docs/dirigo/COMPARISON.md)
 and [`docs/dirigo/ARCH-MATRIX.md`](docs/dirigo/ARCH-MATRIX.md).
+
+### Other machines and backends
+
+**Arc Pro B70 (SYCL), Qwen3.8 IQ1_M pack, 543-token prompt, 257 tokens generated.** Six reps per arm,
+same server, same config, same flags, only the engine binary swapped:
+
+| engine | decode, six reps | mean |
+| --- | --- | ---: |
+| v0.2.21 (the previously deployed engine) | 74.4 · 76.0 · 76.9 · 73.7 · 82.5 · 90.4 | 79.0 tok/s |
+| this release (v0.2.29) | 72.5 · 74.4 · 81.3 · 81.4 · 77.9 · 79.5 | 78.0 tok/s |
+
+Prefill ~570 tok/s on both. **Parity, and that is the expected result**: no SYCL kernel changed — the
+SK3 LUT is HIP-only. The ±8 tok/s spread inside an arm is an order larger than the 1 tok/s gap between
+them, so this is a tie, not a win or a regression.
+
+**RTX 5060 Ti (CUDA, sm_120), Inkling-2-Mini IQ4_NL — 17.6 GB of weights on a 16 GB card.** Best run
+**275 ppts prefill / 33.2 tok/s decode** at 512 tokens; across six runs of the *same two binaries* decode
+ranged **8.5–33.2 tok/s** and prefill **42–275**. 32.7 tok/s lands exactly on the engine's own measured
+CPU expert lane (29.3 ms/token), so this box is expert-lane bound, and the spread tracked run order
+rather than which binary ran. **No fork-vs-stock claim is made on this machine.** What it establishes is
+architecture coverage: the same 49 MB file carries `sm_120`, `sm_89` and `sm_86`, and executed on all
+three — 5060 Ti here, and 336.8 prefill / 34.0 decode on an RTX 4070 (`sm_89`) and 338.3 / 32.6 on an
+RTX 3060 (`sm_86`) from a binary built on the 5060 Ti's machine.
+
+A note on why the CUDA numbers are so much lower than the HIP ones: neither the LUT nor a CUDA kernel is
+the issue — the 4070/3060 pair runs with experts spilling to the CPU lane too (46.1 vs 93.3 ms/token,
+i.e. 21.7 vs 10.7 tok/s for the lane choice). Those figures prove the images execute; they are not a
+GPU speed claim.
 
 ## What this is not
 

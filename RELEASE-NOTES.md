@@ -40,6 +40,19 @@ pair the LUT rewrote is actually driven; the synthetic bench is not that workloa
 The CUDA numbers are low because a 17.6 GB model on a 12 GB card spills experts and the engine chose its
 CPU lane (46.1 vs 93.3 ms/token); they prove the architecture images execute, not the kernel's speed.
 
+### Other machines (measured after the tag, added to the notes)
+
+**Arc Pro B70 (SYCL), Qwen3.8 IQ1_M, 543-token prompt, 257 generated, six reps per arm, only the engine
+swapped:** v0.2.21 — 74.4 · 76.0 · 76.9 · 73.7 · 82.5 · 90.4 (mean **79.0** tok/s); this release — 72.5 ·
+74.4 · 81.3 · 81.4 · 77.9 · 79.5 (mean **78.0**). Prefill ~570 tok/s both. **Parity** — expected, because
+no SYCL kernel changed; the LUT is HIP-only. The ±8 tok/s spread inside an arm dwarfs the gap.
+
+**RTX 5060 Ti (CUDA sm_120), 17.6 GB model on a 16 GB card:** best **275 ppts / 33.2 tok/s**; across six
+runs of the same two binaries decode ranged **8.5–33.2** and prefill **42–275**, tracking run order rather
+than the binary. 32.7 tok/s is exactly the engine's measured CPU expert lane (29.3 ms/token), so the box
+is expert-lane bound and **no fork-vs-stock claim is made there**. It proves coverage: one 49 MB file,
+`sm_120`/`sm_89`/`sm_86`, executed on a 5060 Ti, an RTX 4070 (336.8 / 34.0) and an RTX 3060 (338.3 / 32.6).
+
 ## Verification
 
 - `terminal/serve` full suite: **2,810 tests, 27 skipped, 1 failure** — `test_telemetry_adl.test_reader_choice`,
