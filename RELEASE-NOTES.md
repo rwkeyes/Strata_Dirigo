@@ -17,17 +17,33 @@ release carries the fork's levers onto the new base and adds the two engine-side
 
 ## Measured
 
-**RX 7900 XTX (gfx1100), `Inkling-2-Mini-SQ-10-abliterated.strata`, both arms from the same tag.** Serving
-lane = server + `--draft auto`, 508-token prompt, 257 tokens generated, two separate model loads per arm:
+Decode rates in **tokens/s**, one engine at a time, GPU otherwise idle. The workload column distinguishes
+the **serving lane** (server + `--draft auto`, real prompt, 257 tokens generated — what a user sees) from
+the engine's **`--bench`** (synthetic prompt, no speculation).
 
-| engine | rep 1 | rep 2 |
-| --- | ---: | ---: |
-| stock v0.2.29 | 108.7 tok/s | 105.4 tok/s |
-| **this fork** | **119.4 tok/s** | **116.1 tok/s** |
+| machine | backend | engine | workload | prefill | decode | vs stock |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| RX 7900 XTX | HIP `gfx1100` | stock v0.2.29 | serving, 508 in / 257 out | — | 108.7 · 105.4 | — |
+| RX 7900 XTX | HIP `gfx1100` | **this fork** | serving, 508 / 257 | — | **119.4 · 116.1** | **+10 %** |
+| RX 7900 XTX | HIP `gfx1100` | stock v0.2.29 | `--bench`, 512 tok | — | 80.0 | — |
+| RX 7900 XTX | HIP `gfx1100` | this fork | `--bench`, 512 tok | — | 79.5 | −0.7 % |
+| RX 7900 XTX | HIP `gfx1100` | stock v0.2.29 | `--bench`, 10,240 tok | — | 68.9 | — |
+| RX 7900 XTX | HIP `gfx1100` | this fork | `--bench`, 10,240 tok | — | 68.5 | −0.5 % |
+| Arc Pro B70 | SYCL | v0.2.21 (deployed) | serving, 543 / 257, 6 reps | ~570 | 79.0 (73.7–90.4) | — |
+| Arc Pro B70 | SYCL | this release | serving, 543 / 257, 6 reps | ~570 | 78.0 (72.5–81.4) | parity |
+| RTX 5060 Ti | CUDA `sm_120` | stock v0.2.29 | `--bench`, 512 / 64 | 275 | 33.2 | — |
+| RTX 5060 Ti | CUDA `sm_120` | this fork | `--bench`, 512 / 64 | 137 | 14.3 | not comparable |
+| RTX 4070 | CUDA `sm_89` | this fork | `--bench` | 336.8 | 34.0 | — |
+| RTX 3060 | CUDA `sm_86` | this fork | `--bench` | 338.3 | 32.6 | — |
 
-Engine micro-benchmark (`--bench`, no speculation): **parity** — 80.0 vs 79.5 tok/s at 512 tokens,
-68.9 vs 68.5 at 10,240. The win is in the serving lane because that is where the per-token expert GEMV
-pair the LUT rewrote is actually driven; the synthetic bench is not that workload.
+- **Only the first two rows are a fork-vs-stock comparison in the lane the change targets** — +10 %, two
+  separate model loads per arm, non-overlapping, output bit-identical.
+- **The `--bench` rows are parity because that workload does not drive the per-token expert GEMV pair the
+  LUT rewrote.** Do not quote them as the fork's speed, nor the +10 % as a kernel-wide gain.
+- **B70 parity is expected** — no SYCL kernel changed. **The 5060 Ti rows are not a comparison and nothing
+  is claimed from them:** six runs of the same two binaries ranged 8.5–33.2 tok/s decode, in run order;
+  32.7 tok/s is exactly the engine-measured CPU expert lane (29.3 ms/token) with a 17.6 GB model on a 16 GB
+  card, so the better row is a floor.
 
 **One binary per backend, architecture proven by execution:**
 
@@ -39,19 +55,6 @@ pair the LUT rewrote is actually driven; the synthetic bench is not that workloa
 
 The CUDA numbers are low because a 17.6 GB model on a 12 GB card spills experts and the engine chose its
 CPU lane (46.1 vs 93.3 ms/token); they prove the architecture images execute, not the kernel's speed.
-
-### Other machines (measured after the tag, added to the notes)
-
-**Arc Pro B70 (SYCL), Qwen3.8 IQ1_M, 543-token prompt, 257 generated, six reps per arm, only the engine
-swapped:** v0.2.21 — 74.4 · 76.0 · 76.9 · 73.7 · 82.5 · 90.4 (mean **79.0** tok/s); this release — 72.5 ·
-74.4 · 81.3 · 81.4 · 77.9 · 79.5 (mean **78.0**). Prefill ~570 tok/s both. **Parity** — expected, because
-no SYCL kernel changed; the LUT is HIP-only. The ±8 tok/s spread inside an arm dwarfs the gap.
-
-**RTX 5060 Ti (CUDA sm_120), 17.6 GB model on a 16 GB card:** best **275 ppts / 33.2 tok/s**; across six
-runs of the same two binaries decode ranged **8.5–33.2** and prefill **42–275**, tracking run order rather
-than the binary. 32.7 tok/s is exactly the engine's measured CPU expert lane (29.3 ms/token), so the box
-is expert-lane bound and **no fork-vs-stock claim is made there**. It proves coverage: one 49 MB file,
-`sm_120`/`sm_89`/`sm_86`, executed on a 5060 Ti, an RTX 4070 (336.8 / 34.0) and an RTX 3060 (338.3 / 32.6).
 
 ## Verification
 

@@ -87,60 +87,47 @@ Engine flags are upstream's (`--help` on the binary); the fork adds none.
 
 ## Performance
 
-Measured on an **RX 7900 XTX (gfx1100)**, `Inkling-2-Mini-SQ-10-abliterated.strata`, both arms built from
-the same tree and tag, one engine at a time with the GPU otherwise idle.
+Decode rates in **tokens/s**, one engine at a time, GPU otherwise idle. Two workloads appear and they are
+not interchangeable: the **serving lane** (server + `--draft auto`, a real prompt, 257 tokens generated —
+what a user actually sees) and the engine's **`--bench`** (synthetic prompt, no speculation). The workload
+column says which one produced the row.
 
-**Real serving lane** — server, `--draft auto`, 508-token prompt, 257 tokens generated, two separate
-model loads per arm:
+| machine | backend | engine | workload | prefill | decode | vs stock |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| RX 7900 XTX | HIP `gfx1100` | stock v0.2.29 | serving, 508 in / 257 out | — | 108.7 · 105.4 | — |
+| RX 7900 XTX | HIP `gfx1100` | **this fork** | serving, 508 / 257 | — | **119.4 · 116.1** | **+10 %** |
+| RX 7900 XTX | HIP `gfx1100` | stock v0.2.29 | `--bench`, 512 tok | — | 80.0 | — |
+| RX 7900 XTX | HIP `gfx1100` | this fork | `--bench`, 512 tok | — | 79.5 | −0.7 % |
+| RX 7900 XTX | HIP `gfx1100` | stock v0.2.29 | `--bench`, 10,240 tok | — | 68.9 | — |
+| RX 7900 XTX | HIP `gfx1100` | this fork | `--bench`, 10,240 tok | — | 68.5 | −0.5 % |
+| Arc Pro B70 | SYCL | v0.2.21 (deployed) | serving, 543 / 257, 6 reps | ~570 | 79.0 (73.7–90.4) | — |
+| Arc Pro B70 | SYCL | this release | serving, 543 / 257, 6 reps | ~570 | 78.0 (72.5–81.4) | parity |
+| RTX 5060 Ti | CUDA `sm_120` | stock v0.2.29 | `--bench`, 512 / 64 | 275 | 33.2 | — |
+| RTX 5060 Ti | CUDA `sm_120` | this fork | `--bench`, 512 / 64 | 137 | 14.3 | not comparable |
+| RTX 4070 | CUDA `sm_89` | this fork | `--bench` | 336.8 | 34.0 | — |
+| RTX 3060 | CUDA `sm_86` | this fork | `--bench` | 338.3 | 32.6 | — |
 
-| engine | rep 1 | rep 2 |
-| --- | ---: | ---: |
-| stock v0.2.29 | 108.7 tok/s | 105.4 tok/s |
-| **this fork** | **119.4 tok/s** | **116.1 tok/s** |
+Models: 7900 XTX — `Inkling-2-Mini-SQ-10-abliterated.strata`; B70 — Qwen3.8 IQ1_M pack; 5060 Ti, 4070 and
+3060 — Inkling-2-Mini IQ4_NL (17.6 GB of weights on the 16 GB and 12 GB cards respectively).
 
-**+10 % decode**, ranges non-overlapping, output bit-identical.
+How to read it:
 
-**Engine micro-benchmark** (`--bench`, no speculation, synthetic prompt):
-
-| lane | stock | fork |
-| --- | ---: | ---: |
-| decode, 512 tok | 80.0 tok/s | 79.5 tok/s |
-| decode, 10,240 tok | 68.9 tok/s | 68.5 tok/s |
-
-Parity. The two lanes disagree because only the serving lane drives the per-token expert GEMV pair the
-LUT rewrote; the synthetic bench spends its time elsewhere. Do not quote the micro-benchmark as the
-fork's speed and do not quote the serving number as a kernel-wide gain.
+- **Only the first two rows are a fork-vs-stock comparison in the lane the change targets.** +10 %, two
+  separate model loads per arm, ranges non-overlapping, output bit-identical.
+- **The `--bench` rows are parity on purpose.** `--bench` generates without speculation and spends its time
+  away from the per-token expert GEMV pair the LUT rewrote. Do not quote the micro-benchmark as the fork's
+  speed, and do not quote the +10 % as a kernel-wide gain.
+- **B70: parity is the expected answer** — no SYCL kernel changed, the LUT is HIP-only. The ±8 tok/s spread
+  inside an arm is an order larger than the 1 tok/s gap, so it is a tie, not a win or a regression.
+- **The two 5060 Ti rows are not a comparison, and the release claims nothing from them.** Six runs of the
+  same two binaries ranged 8.5–33.2 tok/s decode and 42–275 prefill, tracking run order rather than which
+  binary ran; 32.7 tok/s is exactly the engine's own measured CPU expert lane (29.3 ms/token) on a box
+  with 17.6 GB of weights and a 16 GB card. Treat the better row as a floor.
+- **The 4070/3060 rows are coverage, not speed** — the same 49 MB file carries `sm_120`, `sm_89` and `sm_86`
+  and executed on all three, but with experts spilling to the CPU lane (46.1 vs 93.3 ms/token).
 
 Full detail, including the SYCL build and the failures that shaped it: [`docs/dirigo/COMPARISON.md`](docs/dirigo/COMPARISON.md)
 and [`docs/dirigo/ARCH-MATRIX.md`](docs/dirigo/ARCH-MATRIX.md).
-
-### Other machines and backends
-
-**Arc Pro B70 (SYCL), Qwen3.8 IQ1_M pack, 543-token prompt, 257 tokens generated.** Six reps per arm,
-same server, same config, same flags, only the engine binary swapped:
-
-| engine | decode, six reps | mean |
-| --- | --- | ---: |
-| v0.2.21 (the previously deployed engine) | 74.4 · 76.0 · 76.9 · 73.7 · 82.5 · 90.4 | 79.0 tok/s |
-| this release (v0.2.29) | 72.5 · 74.4 · 81.3 · 81.4 · 77.9 · 79.5 | 78.0 tok/s |
-
-Prefill ~570 tok/s on both. **Parity, and that is the expected result**: no SYCL kernel changed — the
-SK3 LUT is HIP-only. The ±8 tok/s spread inside an arm is an order larger than the 1 tok/s gap between
-them, so this is a tie, not a win or a regression.
-
-**RTX 5060 Ti (CUDA, sm_120), Inkling-2-Mini IQ4_NL — 17.6 GB of weights on a 16 GB card.** Best run
-**275 ppts prefill / 33.2 tok/s decode** at 512 tokens; across six runs of the *same two binaries* decode
-ranged **8.5–33.2 tok/s** and prefill **42–275**. 32.7 tok/s lands exactly on the engine's own measured
-CPU expert lane (29.3 ms/token), so this box is expert-lane bound, and the spread tracked run order
-rather than which binary ran. **No fork-vs-stock claim is made on this machine.** What it establishes is
-architecture coverage: the same 49 MB file carries `sm_120`, `sm_89` and `sm_86`, and executed on all
-three — 5060 Ti here, and 336.8 prefill / 34.0 decode on an RTX 4070 (`sm_89`) and 338.3 / 32.6 on an
-RTX 3060 (`sm_86`) from a binary built on the 5060 Ti's machine.
-
-A note on why the CUDA numbers are so much lower than the HIP ones: neither the LUT nor a CUDA kernel is
-the issue — the 4070/3060 pair runs with experts spilling to the CPU lane too (46.1 vs 93.3 ms/token,
-i.e. 21.7 vs 10.7 tok/s for the lane choice). Those figures prove the images execute; they are not a
-GPU speed claim.
 
 ## What this is not
 
